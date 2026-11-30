@@ -21,6 +21,7 @@ data/*.db
 data/*.csv
 data/daily/
 data/research/
+data/intraday/
 output/
 
 # Editors / OS / local tool config
