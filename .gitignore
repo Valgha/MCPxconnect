@@ -19,6 +19,8 @@ data/ticks/
 data/ticks_synthetic/
 data/*.db
 data/*.csv
+data/daily/
+data/research/
 output/
 
 # Editors / OS
