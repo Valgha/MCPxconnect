@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCPx Control Panel</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --ink: #14171f; --muted: #667085; --line: #e4e7ec;
+    --good: #12805c; --bad: #c4320a; --warn: #b54708; --accent: #3e4ccf;
+    --good-bg: #e7f6ef; --bad-bg: #fdeceb; --warn-bg: #fef4e6; --chip: #eef0f4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115; --card: #171a21; --ink: #e8eaf0; --muted: #8b93a7; --line: #262b36;
+      --good: #3ccb8f; --bad: #ff7a59; --warn: #f5b04c; --accent: #8b97ff;
+      --good-bg: #12291f; --bad-bg: #2d1712; --warn-bg: #2b2112; --chip: #222733;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 16px 40px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-bottom: 18px; }
+  h1 { font-size: 18px; margin: 0; letter-spacing: .2px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted);
+       margin: 0 0 10px; font-weight: 600; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { background: var(--chip); border-radius: 999px; padding: 3px 10px; font-size: 12px; color: var(--muted); }
+  .chip.good { background: var(--good-bg); color: var(--good); }
+  .chip.bad { background: var(--bad-bg); color: var(--bad); }
+  .chip.warn { background: var(--warn-bg); color: var(--warn); }
+  .updated { margin-left: auto; color: var(--muted); font-size: 12px; }
+  .banner { border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; display: none; }
+  .banner.show { display: block; }
+  .banner.bad { background: var(--bad-bg); color: var(--bad); }
+  .banner.warn { background: var(--warn-bg); color: var(--warn); }
+  .grid { display: grid; gap: 12px; }
+  .kpis { grid-template-columns: repeat(6, minmax(0, 1fr)); margin-bottom: 12px; }
+  @media (max-width: 1000px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+  .kpi .label { color: var(--muted); font-size: 12px; }
+  .kpi .value { font-size: 22px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .pos { color: var(--good); } .neg { color: var(--bad); }
+  .bar { height: 6px; background: var(--chip); border-radius: 99px; margin-top: 8px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+  .bar.hot > span { background: var(--bad); }
+  .two { grid-template-columns: minmax(0, 1fr) 320px; margin-bottom: 12px; }
+  @media (max-width: 860px) { .two { grid-template-columns: 1fr; } }
+  .kill { display: flex; flex-direction: column; gap: 10px; }
+  .kill .state { font-size: 15px; font-weight: 600; }
+  .kill input { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line);
+                background: var(--bg); color: var(--ink); font: inherit; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 8px; padding: 10px 14px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  .btn-stop { background: var(--bad); color: #fff; }
+  .btn-resume { background: var(--chip); color: var(--ink); }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  td.num, th.num { text-align: right; }
+  .empty { color: var(--muted); padding: 10px 2px; }
+  .muted { color: var(--muted); }
+  section { margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>MCPx Control Panel</h1>
+    <div class="chips" id="chips"></div>
+    <div class="updated" id="updated">Loading…</div>
+  </header>
+
+  <div class="banner bad" id="banner-kill"></div>
+  <div class="banner warn" id="banner-stale"></div>
+
+  <div class="grid kpis" id="kpis"></div>
+
+  <div class="grid two">
+    <div class="card">
+      <h2>Open positions</h2>
+      <div class="scroll" id="positions"></div>
+    </div>
+    <div class="card kill">
+      <h2>Kill switch</h2>
+      <div class="state" id="kill-state">—</div>
+      <div class="muted" id="kill-reason"></div>
+      <input id="kill-input" maxlength="200" placeholder="Reason (optional)">
+      <button class="btn-stop" id="btn-kill">Stop new entries</button>
+      <button class="btn-resume" id="btn-resume">Resume trading</button>
+      <div class="muted" style="font-size:12px">Blocks new entries immediately. Open positions keep their stop-loss, target and square-off.</div>
+    </div>
+  </div>
+
+  <section class="card">
+    <h2 id="trades-title">Recent trades</h2>
+    <div class="scroll" id="trades"></div>
+  </section>
+
+  <section class="card">
+    <h2>Recent runs</h2>
+    <div class="scroll" id="runs"></div>
+  </section>
+</div>
+
+<script>
+(() => {
+  // Optional token: open the panel as http://127.0.0.1:8787/#token=YOUR_TOKEN
+  const hashToken = new URLSearchParams(location.hash.slice(1)).get("token");
+  let token = null;
+  try {
+    if (hashToken) { sessionStorage.setItem("panelToken", hashToken); history.replaceState(null, "", location.pathname); }
+    token = sessionStorage.getItem("panelToken");
+  } catch (e) { token = hashToken; }
+
+  const headers = (extra = {}) => Object.assign(token ? { "X-Panel-Token": token } : {}, extra);
+  const $ = (id) => document.getElementById(id);
+  const inr = (v, d = 2) => v === null || v === undefined || Number.isNaN(+v) ? "—"
+    : "₹" + (+v).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
+  const num = (v, d = 2) => v === null || v === undefined ? "—"
+    : (+v).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
+  const sign = (v) => (+v > 0 ? "pos" : +v < 0 ? "neg" : "");
+  const time = (s) => s ? String(s).replace("T", " ").slice(5, 19) : "—";
+  const hold = (s) => s === null || s === undefined ? "—" : s < 60 ? `${Math.round(s)}s` : `${(s / 60).toFixed(1)}m`;
+
+  function el(tag, attrs = {}, text) {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  function table(target, cols, rows, emptyText) {
+    const box = $(target);
+    box.replaceChildren();
+    if (!rows || !rows.length) { box.appendChild(el("div", { class: "empty" }, emptyText)); return; }
+    const t = el("table"), thead = el("thead"), tr = el("tr");
+    cols.forEach((c) => tr.appendChild(el("th", c.num ? { class: "num" } : {}, c.label)));
+    thead.appendChild(tr); t.appendChild(thead);
+    const tbody = el("tbody");
+    rows.forEach((r) => {
+      const row = el("tr");
+      cols.forEach((c) => {
+        const v = c.get(r);
+        const cls = [c.num ? "num" : "", c.tone ? sign(c.tone(r)) : ""].join(" ").trim();
+        row.appendChild(el("td", cls ? { class: cls } : {}, v === null || v === undefined ? "—" : String(v)));
+      });
+      tbody.appendChild(row);
+    });
+    t.appendChild(tbody); box.appendChild(t);
+  }
+
+  function kpi(label, value, sub, tone, barPct, hot) {
+    const c = el("div", { class: "card kpi" });
+    c.appendChild(el("div", { class: "label" }, label));
+    c.appendChild(el("div", { class: "value " + (tone || "") }, value));
+    if (sub) c.appendChild(el("div", { class: "sub" }, sub));
+    if (barPct !== undefined) {
+      const b = el("div", { class: "bar" + (hot ? " hot" : "") }), s = el("span");
+      s.style.width = Math.max(0, Math.min(100, barPct)) + "%";
+      b.appendChild(s); c.appendChild(b);
+    }
+    return c;
+  }
+
+  function render(data) {
+    const st = data.status || {};
+    const risk = st.risk || {};
+    const ks = data.kill_switch || {};
+
+    const chips = $("chips");
+    chips.replaceChildren();
+    const chip = (text, tone) => chips.appendChild(el("span", { class: "chip " + (tone || "") }, text));
+    chip(data.bot_running ? "Bot running" : "Bot not running", data.bot_running ? "good" : "warn");
+    if (st.mode) chip(st.mode.toUpperCase());
+    if (st.feed) chip("Feed: " + st.feed, st.feed === "connected" || st.feed === "replay" ? "good" : st.feed === "stopped" ? "" : "bad");
+    if (st.strategy) chip(st.strategy);
+    chip(ks.active ? "Kill switch ON" : "Kill switch off", ks.active ? "bad" : "");
+    $("updated").textContent = data.status_age_seconds === null || data.status_age_seconds === undefined
+      ? "No live status yet" : `Status ${data.status_age_seconds}s old`;
+
+    $("banner-kill").textContent = ks.active ? "Kill switch active — no new entries. " + (ks.reason || "") : "";
+    $("banner-kill").classList.toggle("show", !!ks.active);
+    const stale = !data.bot_running;
+    $("banner-stale").textContent = st.updated_at
+      ? (st.feed === "stopped" ? "Last session has ended. Showing its final state." : "Status is stale — the bot may have stopped or lost its connection.")
+      : "No running bot found. Start one with `python -m trading_bot paper` (or `replay --speed 60`).";
+    $("banner-stale").classList.toggle("show", stale);
+
+    const kpis = $("kpis");
+    kpis.replaceChildren();
+    const lossUsed = risk.max_daily_loss ? Math.max(0, -((risk.realized_pnl_today || 0) + (st.open_pnl || 0))) / risk.max_daily_loss * 100 : 0;
+    kpis.append(
+      kpi("Equity", inr(st.equity), st.capital ? "Capital " + inr(st.capital, 0) : ""),
+      kpi("Realized today", inr(risk.realized_pnl_today), "", sign(risk.realized_pnl_today)),
+      kpi("Open P&L", inr(st.open_pnl), "", sign(st.open_pnl)),
+      kpi("Trades today", risk.trades_today ?? "—", risk.max_trades_per_day ? `max ${risk.max_trades_per_day}` : "",
+          "", risk.max_trades_per_day ? (risk.trades_today || 0) / risk.max_trades_per_day * 100 : undefined),
+      kpi("Open positions", risk.open_positions ?? "—", risk.max_open_positions ? `max ${risk.max_open_positions}` : ""),
+      kpi("Daily loss used", num(lossUsed, 0) + "%", risk.max_daily_loss ? "limit " + inr(risk.max_daily_loss, 0) : "",
+          lossUsed >= 80 ? "neg" : "", lossUsed, lossUsed >= 80),
+    );
+
+    const open = (st.symbols || []).filter((s) => s.position);
+    table("positions", [
+      { label: "Symbol", get: (s) => s.symbol },
+      { label: "Side", get: (s) => s.position.direction },
+      { label: "Qty", num: 1, get: (s) => s.position.quantity },
+      { label: "Entry", num: 1, get: (s) => num(s.position.entry_price) },
+      { label: "LTP", num: 1, get: (s) => num(s.last_price) },
+      { label: "Stop", num: 1, get: (s) => num(s.position.stop_loss) },
+      { label: "Target", num: 1, get: (s) => num(s.position.target) },
+      { label: "Open P&L", num: 1, get: (s) => inr(s.position.unrealized_pnl), tone: (s) => s.position.unrealized_pnl },
+    ], open, "No open positions.");
+
+    $("kill-state").textContent = ks.active ? "ACTIVE — entries blocked" : "Off — trading allowed";
+    $("kill-state").className = "state " + (ks.active ? "neg" : "pos");
+    $("kill-reason").textContent = ks.active && ks.reason ? ks.reason : "";
+    $("btn-kill").disabled = !!ks.active;
+    $("btn-resume").disabled = !ks.active;
+
+    const run = data.current_run;
+    $("trades-title").textContent = run
+      ? `Trades — ${run.run_id}` + (run.trades !== undefined ? ` (${run.trades} trades, net ${inr(run.net_pnl)})` : "")
+      : "Recent trades";
+    table("trades", [
+      { label: "Exit time", get: (t) => time(t.exit_time) },
+      { label: "Symbol", get: (t) => t.symbol },
+      { label: "Side", get: (t) => t.direction },
+      { label: "Qty", num: 1, get: (t) => t.quantity },
+      { label: "Entry", num: 1, get: (t) => num(t.entry_price) },
+      { label: "Exit", num: 1, get: (t) => num(t.exit_price) },
+      { label: "Held", num: 1, get: (t) => hold(t.holding_seconds) },
+      { label: "Reason", get: (t) => (t.exit_reason || "").split(":")[0] },
+      { label: "Charges", num: 1, get: (t) => inr(t.charges) },
+      { label: "Net P&L", num: 1, get: (t) => inr(t.net_pnl), tone: (t) => t.net_pnl },
+    ], data.trades, "No trades yet in this run.");
+
+    table("runs", [
+      { label: "Started", get: (r) => time(r.started_at) },
+      { label: "Mode", get: (r) => r.mode },
+      { label: "Strategy", get: (r) => r.strategy },
+      { label: "Symbols", get: (r) => r.symbols },
+      { label: "Label", get: (r) => r.label || "" },
+      { label: "Trades", num: 1, get: (r) => r.trades },
+      { label: "Win %", num: 1, get: (r) => r.win_rate_pct ?? "—" },
+      { label: "Expectancy", num: 1, get: (r) => inr(r.expectancy), tone: (r) => r.expectancy },
+      { label: "Charges", num: 1, get: (r) => inr(r.charges) },
+      { label: "Net P&L", num: 1, get: (r) => inr(r.net_pnl), tone: (r) => r.net_pnl },
+    ], data.runs, "No runs recorded yet.");
+  }
+
+  async function refresh() {
+    try {
+      const r = await fetch("/api/status", { headers: headers(), cache: "no-store" });
+      if (r.status === 401) { $("updated").textContent = "Token required — open the panel as /#token=…"; return; }
+      render(await r.json());
+    } catch (e) {
+      $("updated").textContent = "Panel server not reachable";
+    }
+  }
+
+  async function post(path, body) {
+    const r = await fetch(path, { method: "POST", headers: headers({ "Content-Type": "application/json" }), body: JSON.stringify(body || {}) });
+    if (!r.ok) alert("Request failed: " + r.status);
+    refresh();
+  }
+
+  $("btn-kill").addEventListener("click", () => {
+    if (confirm("Activate the kill switch? No new entries will be taken until you resume.")) {
+      post("/api/kill", { reason: $("kill-input").value });
+      $("kill-input").value = "";
+    }
+  });
+  $("btn-resume").addEventListener("click", () => {
+    if (confirm("Clear the kill switch and allow new entries?")) post("/api/resume");
+  });
+
+  refresh();
+  setInterval(refresh, 2000);
+})();
+</script>
+</body>
+</html>

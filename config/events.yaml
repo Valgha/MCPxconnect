@@ -1,0 +1,14 @@
+# Market events the AI supervisor should know about.
+# Keep this up to date from official sources (NSE/BSE corporate announcements, RBI website).
+# F&O expiries are computed automatically (see supervisor.expiry_weekday in settings.yaml);
+# add an `expiry` entry here only to correct one that moves because of a holiday.
+#
+# kinds: results | expiry | rbi_policy | holiday | custom
+#
+# Examples (remove the leading '#' and use real dates):
+# events:
+#   - {date: 2026-12-05, kind: rbi_policy, title: "RBI MPC policy decision"}
+#   - {date: 2027-01-12, kind: results, symbol: TCS, title: "TCS Q3 results"}
+#   - {date: 2026-12-25, kind: holiday, title: "Christmas - market closed"}
+
+events: []

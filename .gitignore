@@ -1,0 +1,31 @@
+# Secrets — never commit
+.env
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Runtime output
+logs/
+state/
+data/cache/
+data/ticks/
+data/ticks_synthetic/
+data/*.db
+data/*.csv
+data/daily/
+data/research/
+output/
+
+# Editors / OS / local tool config
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

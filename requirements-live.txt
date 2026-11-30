@@ -1,0 +1,6 @@
+# Extra packages needed only to talk to Angel One (fetch-candles, check-login, live/paper).
+-r requirements.txt
+smartapi-python>=1.4
+pyotp>=2.9
+websocket-client>=1.6
+logzero>=1.7

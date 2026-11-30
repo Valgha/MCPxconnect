@@ -1,0 +1,9 @@
+[project]
+name = "mcpxconnect-trading-bot"
+version = "0.1.0"
+description = "Automated trading bot for Angel One SmartAPI with backtesting, risk controls and an MCP control layer"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,49 @@
+# Bot configuration.
+# All numbers below are PLACEHOLDERS so the pipeline runs — set your own values
+# for capital and risk limits before paper or live trading.
+
+mode: backtest            # backtest | paper | live  (live also needs LIVE_TRADING_CONFIRMED=yes in .env)
+capital: 100000           # capital allocated to the bot (INR)
+exchange: NSE
+product: INTRADAY         # INTRADAY | DELIVERY | CARRYFORWARD
+timeframe: ONE_MINUTE     # Angel One interval name used for historical candles
+
+session:
+  market_open: "09:15"
+  no_new_entries_after: "15:00"
+  square_off_at: "15:15"  # intraday positions are closed at/after this time
+
+risk:
+  risk_per_trade_pct: 1.0       # % of capital lost if the stop-loss is hit
+  max_daily_loss: 2000          # INR; no new entries + flatten once realized+open loss reaches this
+  max_trades_per_day: 10
+  max_open_positions: 3
+  max_position_value_pct: 50    # cap on a single position's value as % of capital
+
+costs:                          # per-segment statutory rates: trading_bot/broker/costs.py
+  brokerage_per_order: 20       # INR per executed order (equity: min of this and brokerage_pct)
+  slippage_pct: 0.02            # adverse fill vs reference price, %
+  gst_pct: 18
+  sebi_per_crore: 10
+  overrides: {}                 # e.g. {OPT: {stt_sell_pct: 0.1}} — verify against your contract notes
+
+feed:                           # live / paper trading
+  symbols: []                   # e.g. [SBIN-EQ, RELIANCE-EQ] or F&O trading symbols
+  candle_seconds: 60            # candle size built from live ticks
+  record_ticks: true            # save every tick to data/ticks/ for later replay
+  warmup_days: 3                # history loaded at start so indicators are ready
+
+db_path: data/bot.db
+tick_dir: data/ticks
+status_file: state/status.json  # live snapshot read by the control panel
+
+strategy:
+  name: ema_crossover
+  params:
+    fast: 9
+    slow: 21
+    stop_loss_pct: 0.5
+    target_pct: 1.0
+    allow_short: true
+
+kill_switch_file: state/KILL_SWITCH
