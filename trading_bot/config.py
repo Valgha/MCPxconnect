@@ -121,6 +121,7 @@ class Settings:
     kill_switch_file: Path = ROOT / "state" / "KILL_SWITCH"
     db_path: Path = ROOT / "data" / "bot.db"
     tick_dir: Path = ROOT / "data" / "ticks"
+    status_file: Path = ROOT / "state" / "status.json"
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -155,6 +156,7 @@ class Settings:
             kill_switch_file=_path("kill_switch_file", "state/KILL_SWITCH"),
             db_path=_path("db_path", "data/bot.db"),
             tick_dir=_path("tick_dir", "data/ticks"),
+            status_file=_path("status_file", "state/status.json"),
         )
 
 

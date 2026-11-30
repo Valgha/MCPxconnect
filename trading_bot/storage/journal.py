@@ -76,6 +76,47 @@ SELECT r.run_id, r.mode, r.strategy, r.symbols, r.label, r.started_at,
        ROUND(AVG(t.holding_seconds), 0) AS avg_hold_seconds
 FROM runs r LEFT JOIN trades t ON t.run_id = r.run_id
 GROUP BY r.run_id;
+
+-- Analytics views (dashboards) -------------------------------------------
+CREATE VIEW IF NOT EXISTS pnl_by_hour AS
+SELECT run_id, CAST(strftime('%H', entry_time) AS INTEGER) AS entry_hour,
+       COUNT(*) AS trades, ROUND(SUM(net_pnl), 2) AS net_pnl,
+       ROUND(AVG(net_pnl), 2) AS expectancy,
+       ROUND(100.0 * SUM(CASE WHEN net_pnl > 0 THEN 1 ELSE 0 END) / COUNT(*), 1) AS win_rate_pct
+FROM trades GROUP BY run_id, entry_hour;
+
+CREATE VIEW IF NOT EXISTS pnl_by_symbol AS
+SELECT run_id, symbol, COUNT(*) AS trades,
+       ROUND(SUM(gross_pnl), 2) AS gross_pnl, ROUND(SUM(charges), 2) AS charges,
+       ROUND(SUM(net_pnl), 2) AS net_pnl, ROUND(AVG(net_pnl), 2) AS expectancy,
+       ROUND(100.0 * SUM(CASE WHEN net_pnl > 0 THEN 1 ELSE 0 END) / COUNT(*), 1) AS win_rate_pct,
+       ROUND(AVG(holding_seconds), 0) AS avg_hold_seconds
+FROM trades GROUP BY run_id, symbol;
+
+CREATE VIEW IF NOT EXISTS pnl_by_exit_reason AS
+SELECT run_id,
+       CASE WHEN instr(exit_reason, ':') > 0
+            THEN substr(exit_reason, 1, instr(exit_reason, ':') - 1) ELSE exit_reason END AS exit_reason,
+       COUNT(*) AS trades, ROUND(SUM(net_pnl), 2) AS net_pnl, ROUND(AVG(net_pnl), 2) AS avg_net_pnl
+FROM trades GROUP BY 1, 2;
+
+CREATE VIEW IF NOT EXISTS slippage_stats AS
+SELECT run_id, symbol, side, COUNT(*) AS orders,
+       ROUND(SUM(slippage), 2) AS total_slippage,
+       ROUND(AVG(slippage), 4) AS avg_slippage_per_order,
+       ROUND(10000.0 * SUM(slippage) / NULLIF(SUM(ref_price * filled_qty), 0), 2) AS slippage_bps
+FROM orders WHERE status = 'COMPLETE' GROUP BY run_id, symbol, side;
+
+CREATE VIEW IF NOT EXISTS run_costs AS
+SELECT r.run_id, r.mode, r.strategy, r.label, r.started_at,
+       COUNT(t.id) AS trades,
+       ROUND(COALESCE(SUM(t.gross_pnl), 0), 2) AS gross_pnl,
+       ROUND(COALESCE(SUM(t.charges), 0), 2) AS charges,
+       ROUND(COALESCE(SUM(t.net_pnl), 0), 2) AS net_pnl,
+       ROUND(100.0 * SUM(t.charges) / NULLIF(SUM(CASE WHEN t.gross_pnl > 0 THEN t.gross_pnl END), 0), 1)
+           AS charges_pct_of_winning_gross,
+       ROUND(SUM(t.charges) / NULLIF(COUNT(t.id), 0), 2) AS charges_per_trade
+FROM runs r LEFT JOIN trades t ON t.run_id = r.run_id GROUP BY r.run_id;
 """
 
 

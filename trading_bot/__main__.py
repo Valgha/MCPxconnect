@@ -120,14 +120,22 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     instruments = [Instrument(s, tokens[s], settings.exchange, segment=args.segment)
                    for s in source.symbols]
 
+    from .monitor import StatusWriter
+
+    # Paced replays behave like a live session: shared kill switch, status file, prompt DB writes.
+    paced = bool(args.speed)
     journal = None
+    run_id = new_run_id("replay")
     if not args.no_db:
-        journal = SqliteJournal(settings.db_path, new_run_id("replay"), autocommit_every=500)
+        journal = SqliteJournal(settings.db_path, run_id, autocommit_every=1 if paced else 500)
         journal.start_run("replay", name, params, source.symbols, label=args.label)
     runner = LiveRunner(settings, name, params, instruments, MockBroker(settings.costs),
-                        KillSwitch(None), journal=journal)
-    print(f"Replaying ticks for {', '.join(source.symbols)} with {name} {params}")
-    metrics = runner.run_replay(source)
+                        KillSwitch(settings.kill_switch_file if paced else None), journal=journal,
+                        status_writer=StatusWriter(settings.status_file) if paced else None,
+                        mode="replay", run_id=run_id)
+    print(f"Replaying ticks for {', '.join(source.symbols)} with {name} {params}"
+          + (f" at {args.speed:g}x real time" if paced else ""))
+    metrics = runner.run_replay(source, speed=args.speed)
     if journal is not None:
         journal.end_run(metrics)
         journal.close()
@@ -162,11 +170,15 @@ def _cmd_paper(args: argparse.Namespace) -> int:
 
     angel = AngelOneBroker(load_credentials(), live_enabled=False)  # data only
     angel.connect()
+    from .monitor import StatusWriter
+
     journal = SqliteJournal(settings.db_path, new_run_id("paper"))
     journal.start_run("paper", name, params, [i.symbol for i in instruments], label=args.label)
     recorder = TickRecorder(settings.tick_dir) if settings.feed.record_ticks else None
     runner = LiveRunner(settings, name, params, instruments, MockBroker(settings.costs),
-                        KillSwitch(settings.kill_switch_file), journal=journal, recorder=recorder)
+                        KillSwitch(settings.kill_switch_file), journal=journal, recorder=recorder,
+                        status_writer=StatusWriter(settings.status_file), mode="paper",
+                        run_id=journal.run_id)
 
     interval = SECONDS_TO_INTERVAL.get(settings.feed.candle_seconds)
     if interval:
@@ -190,6 +202,21 @@ def _cmd_paper(args: argparse.Namespace) -> int:
     journal.end_run(metrics)
     journal.close()
     _print_metrics(f"Paper session {journal.run_id}", metrics)
+    return 0
+
+
+def _cmd_panel(args: argparse.Namespace) -> int:
+    from .monitor.panel import create_server
+
+    settings = load_settings(args.config)
+    server = create_server(settings, host=args.host, port=args.port)
+    print(f"Control panel on http://{args.host}:{args.port}/  (Ctrl+C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
     return 0
 
 
@@ -304,6 +331,8 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("replay", help="paper-trade recorded (or synthetic) ticks")
     rp.add_argument("--ticks", nargs="+", help="tick CSV files or folders (default: synthetic)")
     rp.add_argument("--synthetic-days", type=int, default=3)
+    rp.add_argument("--speed", type=float,
+                    help="replay at N x real time (e.g. 60) and publish live status for the panel")
     rp.add_argument("--strategy")
     rp.add_argument("--segment", choices=segments, default="EQ")
     rp.add_argument("--label")
@@ -316,6 +345,11 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--stop-at", help="HH:MM to stop (default: square-off + 5 min)")
     pp.add_argument("--label")
     pp.set_defaults(func=_cmd_paper)
+
+    pn = sub.add_parser("panel", help="local control panel (live status, trades, kill switch)")
+    pn.add_argument("--host", default="127.0.0.1")
+    pn.add_argument("--port", type=int, default=8787)
+    pn.set_defaults(func=_cmd_panel)
 
     rn = sub.add_parser("runs", help="list recorded runs from the database")
     rn.add_argument("--limit", type=int, default=20)

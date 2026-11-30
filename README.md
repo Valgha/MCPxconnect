@@ -20,8 +20,10 @@ trading_bot/
   execution/live_runner.py  tick-driven runner for paper trading and tick replay
   backtest/          Backtest runner, metrics, out-of-sample split, stress tests
   feed/              Angel One WebSocket v2 feed, candle builder, tick recorder, replay
-  storage/           SQLite journal (runs, signals, orders, trades, equity) + views
+  storage/           SQLite journal (runs, signals, orders, trades, equity) + analytics views
+  monitor/           live status snapshot (state/status.json) + local control panel
 config/settings.yaml capital, session times, risk limits, costs, feed, strategy
+docs/dashboards.md   Metabase dashboard definitions (SQL per card)
 tests/               pytest suite
 ```
 
@@ -49,8 +51,10 @@ python -m trading_bot backtest --csv <file> --segment OPT               # use th
 python -m trading_bot paper --symbols SBIN-EQ RELIANCE-EQ
 python -m trading_bot replay --ticks data\ticks\2026-12-01              # re-run a recorded day
 python -m trading_bot replay                                            # synthetic ticks demo
+python -m trading_bot replay --speed 120                                # paced replay, visible in the panel
 
 # results & control
+python -m trading_bot panel                                             # control panel: http://127.0.0.1:8787
 python -m trading_bot runs                                              # recent runs from the database
 python -m trading_bot status
 python -m trading_bot kill --reason "manual stop"                       # block all new entries
@@ -59,7 +63,19 @@ pytest
 ```
 
 Every backtest/replay/paper session is recorded in `data/bot.db` (tables `runs`, `signals`,
-`orders`, `trades`, `equity`; views `daily_pnl`, `run_summary`). Backtests also write CSVs to `output/`.
+`orders`, `trades`, `equity`; views `daily_pnl`, `run_summary`, `pnl_by_hour`, `pnl_by_symbol`,
+`pnl_by_exit_reason`, `slippage_stats`, `run_costs`). Backtests also write CSVs to `output/`.
+
+## Control panel and dashboards
+
+* **Control panel** (`python -m trading_bot panel`): live equity, today's P&L, open positions with
+  stop/target, risk-limit usage, recent trades and runs, and a **kill switch** button. It refreshes
+  every 2 s from `state/status.json` (written by `paper` and paced `replay`) and the database.
+  Listens on 127.0.0.1 only. Set `PANEL_TOKEN` in `.env` to require a token
+  (open `http://127.0.0.1:8787/#token=<value>`); a token is mandatory for non-local `--host`.
+* **Metabase dashboards**: see [docs/dashboards.md](docs/dashboards.md) for how to connect and
+  the SQL for each card (run comparison, equity curve, daily P&L, P&L by hour/symbol/exit reason,
+  costs vs gross, slippage).
 
 ## Is a strategy profitable? (scalping checklist)
 
@@ -102,7 +118,8 @@ Subclass `Strategy` in `trading_bot/strategies/`, implement `prepare()` (indicat
 - [x] Milestone 2 — segment cost models (EQ intraday/delivery, FUT, OPT), SQLite journal,
       out-of-sample + stress tests, WebSocket v2 tick feed, candle builder, tick recording,
       paper trading and tick replay with tick-level SL/target/square-off
-- [ ] Milestone 3 — Metabase dashboards + live control panel (positions, P&L, kill switch)
+- [x] Milestone 3 — live control panel (positions, P&L, risk usage, kill switch), status snapshot,
+      analytics views, Metabase dashboard definitions (creation pending a Metabase connection)
 - [ ] Milestone 4 — live order lifecycle (broker-side SL orders, fill tracking, reconciliation, order-rate cap)
 - [ ] Milestone 5 — MCP server (status, P&L, positions, pause/resume) with auth and audit log
 - [ ] Your scalping strategies

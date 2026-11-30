@@ -19,9 +19,12 @@ data/ticks/
 data/ticks_synthetic/
 data/*.db
 data/*.csv
+data/daily/
+data/research/
 output/
 
-# Editors / OS
+# Editors / OS / local tool config
+.claude/
 .vscode/
 .idea/
 .DS_Store

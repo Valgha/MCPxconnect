@@ -23,6 +23,7 @@ from ..config import Settings
 from ..feed.candles import Candle, CandleBuilder
 from ..feed.recorder import TickRecorder
 from ..models import Instrument, Tick
+from ..monitor.status import StatusWriter
 from ..risk.kill_switch import KillSwitch
 from ..risk.manager import RiskManager
 from ..storage.journal import Journal, NullJournal
@@ -60,9 +61,18 @@ class LiveRunner:
         kill_switch: KillSwitch,
         journal: Journal | None = None,
         recorder: TickRecorder | None = None,
+        status_writer: StatusWriter | None = None,
+        mode: str = "paper",
+        run_id: str | None = None,
     ):
         if not instruments:
             raise ValueError("No instruments to trade")
+        self.status_writer = status_writer
+        self.mode = mode
+        self.run_id = run_id
+        self.strategy_name = strategy_name
+        self.feed_state = "replay" if mode == "replay" else "starting"
+        self.kill_switch = kill_switch
         self.settings = settings
         self.broker = broker
         self.journal: Journal = journal or NullJournal()
@@ -107,6 +117,61 @@ class LiveRunner:
         if slot.engine.has_pending:
             slot.engine.execute_pending(tick.ts, tick.ltp)
         slot.engine.on_tick(tick.ts, tick.ltp)
+        self.publish_status()
+
+    # ---- live status ---------------------------------------------------
+    def snapshot(self) -> dict:
+        symbols = []
+        for sym, slot in self.slots.items():
+            pos = slot.engine.position
+            position = None
+            if pos is not None:
+                position = {
+                    "direction": "LONG" if pos.side > 0 else "SHORT",
+                    "quantity": pos.quantity,
+                    "entry_price": pos.entry_price,
+                    "entry_time": pos.entry_time,
+                    "stop_loss": round(pos.stop_loss, 2) if pos.stop_loss is not None else None,
+                    "target": round(pos.target, 2) if pos.target is not None else None,
+                    "unrealized_pnl": round(pos.unrealized_pnl(slot.last_price), 2)
+                    if slot.last_price is not None else None,
+                }
+            symbols.append({
+                "symbol": sym,
+                "last_price": slot.last_price,
+                "last_tick_at": slot.last_ts,
+                "candles": len(slot.candles),
+                "realized_pnl": round(slot.engine.realized_pnl, 2),
+                "trades": len(slot.engine.trades),
+                "position": position,
+            })
+        open_pnl = sum(s["position"]["unrealized_pnl"] or 0 for s in symbols if s["position"])
+        risk = self.risk
+        return {
+            "updated_at": datetime.now(),
+            "mode": self.mode,
+            "run_id": self.run_id,
+            "strategy": self.strategy_name,
+            "feed": self.feed_state,
+            "kill_switch": {"active": self.kill_switch.active, "reason": self.kill_switch.reason},
+            "capital": self.settings.capital,
+            "equity": round(self.total_equity(), 2),
+            "open_pnl": round(open_pnl, 2),
+            "risk": {
+                "realized_pnl_today": round(risk.realized_pnl_today, 2),
+                "trades_today": risk.trades_today,
+                "open_positions": risk.open_positions,
+                "max_daily_loss": risk.config.max_daily_loss,
+                "max_trades_per_day": risk.config.max_trades_per_day,
+                "max_open_positions": risk.config.max_open_positions,
+                "daily_loss_reached": risk.daily_loss_reached(open_pnl),
+            },
+            "symbols": symbols,
+        }
+
+    def publish_status(self, force: bool = False) -> None:
+        if self.status_writer is not None:
+            self.status_writer.maybe_write(self.snapshot, force=force)
 
     def flush_idle(self, now: datetime) -> None:
         """Close candles whose time is up even if no new tick arrived (quiet markets)."""
@@ -150,6 +215,8 @@ class LiveRunner:
                 slot.engine.finish(slot.last_ts, slot.last_price)
         if self.recorder is not None:
             self.recorder.close()
+        self.feed_state = "stopped"
+        self.publish_status(force=True)
         trades = self.all_trades()
         running = self.settings.capital
         points = [(trades[0].entry_time, running)] if trades else []
@@ -161,10 +228,24 @@ class LiveRunner:
         return compute_metrics(trades, equity, self.settings.capital)
 
     # ---- drivers -------------------------------------------------------
-    def run_replay(self, source) -> dict:
-        for symbol, tick in source:
-            if symbol in self.slots:
+    def run_replay(self, source, speed: float | None = None) -> dict:
+        """Replay ticks. `speed` = N x real time (e.g. 60), None = as fast as possible."""
+        import time as _time
+
+        self.feed_state = "replay"
+        prev = None
+        try:
+            for symbol, tick in source:
+                if symbol not in self.slots:
+                    continue
+                if speed and prev is not None:
+                    gap = (tick.ts - prev).total_seconds() / speed
+                    if gap > 0:
+                        _time.sleep(min(gap, 1.0))
+                prev = tick.ts
                 self.process_tick(symbol, tick)
+        except KeyboardInterrupt:
+            log.warning("Replay stopped by user")
         return self.finish()
 
     def run_live(self, feed, stop_at: time, poll_seconds: float = 0.5) -> dict:
@@ -182,6 +263,10 @@ class LiveRunner:
                     pass
                 now = datetime.now()
                 self.flush_idle(now)
+                connected = getattr(feed, "connected", None)
+                if connected is not None:
+                    self.feed_state = "connected" if connected.is_set() else "disconnected"
+                self.publish_status()
                 if now.time() >= stop_at:
                     log.info("Session end reached")
                     break

@@ -35,6 +35,7 @@ feed:                           # live / paper trading
 
 db_path: data/bot.db
 tick_dir: data/ticks
+status_file: state/status.json  # live snapshot read by the control panel
 
 strategy:
   name: ema_crossover
