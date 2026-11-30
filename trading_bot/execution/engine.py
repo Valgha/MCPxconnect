@@ -52,8 +52,12 @@ class TradingEngine:
         settings: Settings,
         instrument: Instrument,
         journal: Journal | None = None,
+        overrides=None,
     ):
+        """`overrides`: optional supervisor view with entry_decision()/flatten_reason()
+        (trading_bot.supervisor.overrides.OverrideView). None = no supervisor (backtests)."""
         self.journal: Journal = journal or NullJournal()
+        self.overrides = overrides
         self.broker = broker
         self.strategy = strategy
         self.risk = risk
@@ -74,6 +78,7 @@ class TradingEngine:
         past_square_off = self._intraday and ts.time() >= session.square_off_at
 
         self.execute_pending(ts, o)
+        self._check_flatten(ts, o)
 
         if self.position is not None and past_square_off:
             self._exit(ts, o, "square_off")
@@ -112,6 +117,9 @@ class TradingEngine:
         if self._intraday and ts.time() >= self.settings.session.square_off_at:
             self._exit(ts, price, "square_off")
             return
+        self._check_flatten(ts, price)
+        if self.position is None:
+            return
         self._check_exit_levels(ts, price, price, price)
         if self.position is not None and self.risk.daily_loss_reached(
             self.position.unrealized_pnl(price)
@@ -125,6 +133,14 @@ class TradingEngine:
             self._exit(ts, last_price, "end_of_data")
 
     # ---- actions -------------------------------------------------------
+    def _check_flatten(self, ts: datetime, price: float) -> None:
+        if self.position is None or self.overrides is None:
+            return
+        reason = self.overrides.flatten_reason(ts, self.strategy.name, self.instrument.symbol)
+        if reason:
+            self._pending = None
+            self._exit(ts, price, f"supervisor_flatten: {reason}")
+
     def _execute_signal(self, ts: datetime, signal: Signal, price: float) -> None:
         if signal.action is SignalAction.EXIT:
             if self.position is not None:
@@ -148,9 +164,19 @@ class TradingEngine:
         if not decision.approved:
             log.info("%s: entry blocked: %s", ts, decision.reason)
             return
+        size_mult = 1.0
+        if self.overrides is not None:
+            od = self.overrides.entry_decision(ts, self.strategy.name, self.instrument.symbol)
+            if not od.allowed:
+                log.info("%s: entry blocked by supervisor: %s", ts, "; ".join(od.reasons))
+                return
+            size_mult = od.size_multiplier
 
         stop, _ = self.strategy.exit_levels(side, price)
         qty = self.risk.position_size(price, stop, self.instrument.lot_size)
+        if size_mult < 1.0:
+            lot = max(1, self.instrument.lot_size)
+            qty = (int(qty * size_mult) // lot) * lot
         if qty <= 0:
             log.info("%s: position size is 0, skipping", ts)
             return

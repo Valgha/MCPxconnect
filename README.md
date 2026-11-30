@@ -120,6 +120,12 @@ Subclass `Strategy` in `trading_bot/strategies/`, implement `prepare()` (indicat
       paper trading and tick replay with tick-level SL/target/square-off
 - [x] Milestone 3 — live control panel (positions, P&L, risk usage, kill switch), status snapshot,
       analytics views, Metabase dashboard definitions (creation pending a Metabase connection)
+- [x] Strategy research — 100 published daily strategies, 10-year ₹10k backtests, luck-adjusted ranking
+      (`python -m trading_bot.research run`)
+- [x] AI supervisor — risk-only overrides wired into the engine, news (RSS) + event calendar,
+      briefing pack with rule suggestions, decision log (`python -m trading_bot supervisor ...`,
+      see docs/agent_playbook.md)
+- [ ] ML signal filter/sizer (walk-forward) and with/without-supervisor paper A/B test
 - [ ] Milestone 4 — live order lifecycle (broker-side SL orders, fill tracking, reconciliation, order-rate cap)
 - [ ] Milestone 5 — MCP server (status, P&L, positions, pause/resume) with auth and audit log
 - [ ] Your scalping strategies

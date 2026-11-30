@@ -64,9 +64,11 @@ class LiveRunner:
         status_writer: StatusWriter | None = None,
         mode: str = "paper",
         run_id: str | None = None,
+        overrides=None,
     ):
         if not instruments:
             raise ValueError("No instruments to trade")
+        self.overrides = overrides
         self.status_writer = status_writer
         self.mode = mode
         self.run_id = run_id
@@ -82,7 +84,8 @@ class LiveRunner:
         self.token_map: dict[str, str] = {}
         for inst in instruments:
             strategy = create_strategy(strategy_name, strategy_params)
-            engine = TradingEngine(broker, strategy, self.risk, settings, inst, journal=self.journal)
+            engine = TradingEngine(broker, strategy, self.risk, settings, inst,
+                                   journal=self.journal, overrides=overrides)
             self.slots[inst.symbol] = _Slot(inst, strategy, engine,
                                             CandleBuilder(settings.feed.candle_seconds))
             self.token_map[inst.token] = inst.symbol
@@ -167,7 +170,16 @@ class LiveRunner:
                 "daily_loss_reached": risk.daily_loss_reached(open_pnl),
             },
             "symbols": symbols,
+            "overrides": self._override_summary(),
         }
+
+    def _override_summary(self) -> list[str]:
+        if self.overrides is None:
+            return []
+        try:
+            return [o.describe() for o in self.overrides.store.active()]
+        except Exception:  # noqa: BLE001 — status must never crash trading
+            return ["override store unreadable"]
 
     def publish_status(self, force: bool = False) -> None:
         if self.status_writer is not None:

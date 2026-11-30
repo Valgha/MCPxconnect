@@ -106,6 +106,41 @@ class StrategyConfig:
     params: dict = field(default_factory=dict)
 
 
+DEFAULT_NEWS_FEEDS = (
+    ("ET Markets", "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"),
+    ("ET Stocks", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
+    ("Livemint Markets", "https://www.livemint.com/rss/markets"),
+    ("Business Standard Markets", "https://www.business-standard.com/rss/markets-106.rss"),
+)
+
+
+@dataclass(frozen=True)
+class SupervisorConfig:
+    """Limits for the AI supervisor (agent). The agent can only REDUCE risk."""
+
+    agent_max_override_hours: float = 72.0     # agent/rule overrides must expire within this
+    override_refresh_seconds: float = 5.0      # how often the engine re-reads overrides
+    news_feeds: tuple = DEFAULT_NEWS_FEEDS     # (name, url) RSS feeds
+    expiry_weekday: int = 1                    # NSE index F&O expiry weekday (0=Mon, 1=Tue)
+    events_file: Path = ROOT / "config" / "events.yaml"
+
+    def __post_init__(self) -> None:
+        if not 0 < self.agent_max_override_hours <= 24 * 14:
+            raise ConfigError("supervisor.agent_max_override_hours must be in (0, 336]")
+        if not 0 <= self.expiry_weekday <= 4:
+            raise ConfigError("supervisor.expiry_weekday must be 0-4 (Mon-Fri)")
+
+    @classmethod
+    def from_dict(cls, data: dict | None) -> "SupervisorConfig":
+        data = dict(data or {})
+        if "news_feeds" in data:
+            data["news_feeds"] = tuple((f["name"], f["url"]) for f in data["news_feeds"])
+        if "events_file" in data:
+            p = Path(data["events_file"])
+            data["events_file"] = p if p.is_absolute() else ROOT / p
+        return cls(**data)
+
+
 @dataclass(frozen=True)
 class Settings:
     mode: str = "backtest"
@@ -118,6 +153,7 @@ class Settings:
     costs: CostConfig = field(default_factory=CostConfig)
     strategy: StrategyConfig = field(default_factory=StrategyConfig)
     feed: FeedConfig = field(default_factory=FeedConfig)
+    supervisor: SupervisorConfig = field(default_factory=SupervisorConfig)
     kill_switch_file: Path = ROOT / "state" / "KILL_SWITCH"
     db_path: Path = ROOT / "data" / "bot.db"
     tick_dir: Path = ROOT / "data" / "ticks"
@@ -153,6 +189,7 @@ class Settings:
                 params=dict(strategy.get("params") or {}),
             ),
             feed=FeedConfig.from_dict(data.get("feed")),
+            supervisor=SupervisorConfig.from_dict(data.get("supervisor")),
             kill_switch_file=_path("kill_switch_file", "state/KILL_SWITCH"),
             db_path=_path("db_path", "data/bot.db"),
             tick_dir=_path("tick_dir", "data/ticks"),

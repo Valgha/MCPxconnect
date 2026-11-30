@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
 
@@ -144,6 +145,14 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _override_view(settings: Settings):
+    from .supervisor.overrides import OverrideStore, OverrideView
+
+    sup = settings.supervisor
+    return OverrideView(OverrideStore(settings.db_path, sup.agent_max_override_hours),
+                        sup.override_refresh_seconds)
+
+
 def _parse_symbol(spec: str, default_exchange: str) -> tuple[str, str]:
     if ":" in spec:
         exch, sym = spec.split(":", 1)
@@ -178,7 +187,7 @@ def _cmd_paper(args: argparse.Namespace) -> int:
     runner = LiveRunner(settings, name, params, instruments, MockBroker(settings.costs),
                         KillSwitch(settings.kill_switch_file), journal=journal, recorder=recorder,
                         status_writer=StatusWriter(settings.status_file), mode="paper",
-                        run_id=journal.run_id)
+                        run_id=journal.run_id, overrides=_override_view(settings))
 
     interval = SECONDS_TO_INTERVAL.get(settings.feed.candle_seconds)
     if interval:
@@ -371,7 +380,179 @@ def build_parser() -> argparse.ArgumentParser:
     kill.add_argument("--reason", default="manual")
     kill.set_defaults(func=_cmd_kill)
     sub.add_parser("resume", help="clear the kill switch").set_defaults(func=_cmd_resume)
+    _add_supervisor_parser(sub)
     return parser
+
+
+# ---- supervisor (AI agent layer) -------------------------------------------
+def _actor(requested: str) -> str:
+    """An agent process (MCPX_ACTOR=agent) can never act as the user."""
+    import os
+
+    forced = os.environ.get("MCPX_ACTOR", "").strip().lower()
+    if forced in ("agent", "rule") and requested == "user":
+        raise ConfigError(f"MCPX_ACTOR={forced}: cannot act as user")
+    return forced or requested
+
+
+def _cmd_sup_news(args):
+    from .supervisor import news
+
+    settings = load_settings(args.config)
+    for name, st in news.collect(settings.db_path, settings.supervisor.news_feeds).items():
+        print(f"{name:28s} {st}")
+    return 0
+
+
+def _cmd_sup_events(args):
+    from .supervisor import events
+
+    settings = load_settings(args.config)
+    n = events.sync(settings.db_path, settings.supervisor.events_file, settings.supervisor.expiry_weekday)
+    print(f"Synced {n} events. Next {args.days} days:")
+    for e in events.upcoming(settings.db_path, args.days):
+        print(f"  {e['date']} {e['kind']:10s} {e['symbol'] or '':10s} {e['title']}  [{e['source']}]")
+    return 0
+
+
+def _cmd_sup_brief(args):
+    from .supervisor import events, news
+    from .supervisor.brief import build_brief, render_markdown
+
+    settings = load_settings(args.config)
+    if not args.no_fetch:
+        st = news.collect(settings.db_path, settings.supervisor.news_feeds)
+        failed = [k for k, v in st.items() if not v.startswith("ok")]
+        if failed:
+            print(f"(news feeds failed: {', '.join(failed)})", file=sys.stderr)
+        events.sync(settings.db_path, settings.supervisor.events_file, settings.supervisor.expiry_weekday)
+    b = build_brief(settings, args.kind)
+    text = json.dumps(b, indent=1, default=str) if args.json else render_markdown(b)
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+        print(f"Brief written to {out} (sha {b['sha']})")
+    else:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        print(text)
+    return 0
+
+
+def _cmd_sup_override(args):
+    from .supervisor.overrides import OverrideError, OverridePermissionError, OverrideStore
+
+    settings = load_settings(args.config)
+    store = OverrideStore(settings.db_path, settings.supervisor.agent_max_override_hours)
+    try:
+        if args.op == "list":
+            rows = store.history(args.limit) if args.all else store.active()
+            for o in rows:
+                print(("" if o.status == "active" else f"[{o.status}] ") + o.describe())
+            if not rows:
+                print("No active overrides.")
+        elif args.op == "add":
+            expires = None
+            if args.until:
+                expires = datetime.strptime(args.until, "%Y-%m-%d %H:%M")
+            elif args.hours:
+                expires = datetime.now() + timedelta(hours=args.hours)
+            o = store.add(_actor(args.actor), args.scope, args.target or "*", args.action,
+                          args.reason, expires, args.value)
+            print(f"Added {o.describe()}")
+        else:
+            o = store.revoke(args.id, _actor(args.actor), args.reason)
+            print(f"Revoked #{o.id}")
+    except (OverrideError, OverridePermissionError) as exc:
+        print(f"Refused: {exc}", file=sys.stderr)
+        return 3
+    return 0
+
+
+def _cmd_sup_decision(args):
+    from .supervisor.brief import log_decision, recent_decisions
+
+    settings = load_settings(args.config)
+    if args.list:
+        for d in recent_decisions(settings.db_path, args.limit):
+            first = d["summary"].strip().splitlines()[0] if d["summary"].strip() else ""
+            print(f"#{d['id']} {d['created_at']} {d['kind']:12s} {d['actor']:6s} {first[:100]}")
+        return 0
+    summary = Path(args.summary_file).read_text(encoding="utf-8") if args.summary_file else (args.summary or "")
+    did = log_decision(settings.db_path, args.kind, _actor(args.actor), summary,
+                       json.loads(args.actions) if args.actions else [],
+                       json.loads(args.proposals) if args.proposals else [], args.brief_sha)
+    print(f"Decision #{did} recorded")
+    return 0
+
+
+def _cmd_sup_apply_rules(args):
+    from .supervisor.brief import build_brief
+    from .supervisor.overrides import OverrideError, OverrideStore
+
+    settings = load_settings(args.config)
+    b = build_brief(settings, "rules")
+    store = OverrideStore(settings.db_path, settings.supervisor.agent_max_override_hours)
+    active = {(o.scope, o.target, o.action) for o in store.active()}
+    applied = 0
+    for s in b["suggestions"]:
+        if (s["scope"], s["target"], s["action"]) in active:
+            continue
+        if s["severity"] not in args.severity:
+            continue
+        try:
+            o = store.add("rule", s["scope"], s["target"], s["action"], s["reason"],
+                          datetime.fromisoformat(s["expires_at"]), s["value"])
+            print(f"Applied {o.describe()}")
+            applied += 1
+        except OverrideError as exc:
+            print(f"Skipped ({exc}): {s['reason']}")
+    print(f"{applied} rule override(s) applied")
+    return 0
+
+
+def _add_supervisor_parser(sub) -> None:
+    sp = sub.add_parser("supervisor", help="AI supervisor: news, events, briefs, overrides, decisions")
+    ss = sp.add_subparsers(dest="sup_cmd", required=True)
+    ss.add_parser("news", help="fetch market news RSS feeds").set_defaults(func=_cmd_sup_news)
+    e = ss.add_parser("events", help="sync event calendar and show upcoming")
+    e.add_argument("--days", type=int, default=7)
+    e.set_defaults(func=_cmd_sup_events)
+    b = ss.add_parser("brief", help="build the supervisor briefing")
+    b.add_argument("--kind", default="adhoc", choices=["pre_market", "intraday", "post_market", "adhoc"])
+    b.add_argument("--json", action="store_true")
+    b.add_argument("--no-fetch", action="store_true", help="don't refresh news/events first")
+    b.add_argument("--out")
+    b.set_defaults(func=_cmd_sup_brief)
+    o = ss.add_parser("override", help="list/add/revoke risk overrides")
+    o.add_argument("op", choices=["list", "add", "revoke"])
+    o.add_argument("id", nargs="?", type=int)
+    o.add_argument("--actor", default="user", choices=["user", "agent", "rule"])
+    o.add_argument("--scope", default="global", choices=["global", "strategy", "symbol"])
+    o.add_argument("--target")
+    o.add_argument("--action", choices=["pause_entries", "size_cap", "flatten"])
+    o.add_argument("--value", type=float)
+    o.add_argument("--hours", type=float)
+    o.add_argument("--until", help="YYYY-MM-DD HH:MM")
+    o.add_argument("--reason", default="")
+    o.add_argument("--all", action="store_true", help="list history, not just active")
+    o.add_argument("--limit", type=int, default=50)
+    o.set_defaults(func=_cmd_sup_override)
+    d = ss.add_parser("decision", help="record or list agent decisions")
+    d.add_argument("--list", action="store_true")
+    d.add_argument("--limit", type=int, default=10)
+    d.add_argument("--kind", default="adhoc")
+    d.add_argument("--actor", default="agent", choices=["user", "agent", "rule"])
+    d.add_argument("--summary")
+    d.add_argument("--summary-file")
+    d.add_argument("--actions", help="JSON list")
+    d.add_argument("--proposals", help="JSON list of risk-increasing ideas for the user")
+    d.add_argument("--brief-sha")
+    d.set_defaults(func=_cmd_sup_decision)
+    r = ss.add_parser("apply-rules", help="apply rule suggestions automatically (actor=rule)")
+    r.add_argument("--severity", nargs="+", default=["high"], choices=["low", "medium", "high"])
+    r.set_defaults(func=_cmd_sup_apply_rules)
 
 
 def main(argv: list[str] | None = None) -> int:
