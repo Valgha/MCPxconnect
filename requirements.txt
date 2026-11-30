@@ -1,0 +1,7 @@
+# pandas is pinned below 3.0: on this Windows machine, Smart App Control blocked the
+# pandas 3.1 binaries, while 2.2.x loads fine.
+pandas>=2.2,<3.0
+numpy>=1.24
+pyyaml>=6.0
+python-dotenv>=1.0
+pytest>=7.0
