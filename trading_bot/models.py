@@ -39,6 +39,16 @@ class Instrument:
     exchange: str = "NSE"
     lot_size: int = 1
     tick_size: float = 0.05
+    segment: str = "EQ"      # EQ | FUT | OPT  (selects the cost model)
+
+
+@dataclass(frozen=True)
+class Tick:
+    ts: datetime
+    token: str
+    ltp: float
+    qty: int = 0             # last traded quantity (0 if unknown)
+    volume: int = 0          # cumulative day volume (0 if unknown)
 
 
 @dataclass(frozen=True)

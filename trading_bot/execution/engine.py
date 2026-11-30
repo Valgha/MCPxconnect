@@ -9,6 +9,12 @@ Per candle, in order:
 
 The same engine runs backtests (MockBroker + historical candles), paper trading
 (MockBroker + live candles) and live trading (AngelOneBroker).
+
+With live ticks the runner additionally calls:
+  * `execute_pending(ts, price)` on the first tick after a candle closes, so signals fill
+    immediately rather than a candle late (equivalent to "next candle's open"), and
+  * `on_tick(ts, price)` on every tick, so stop-loss / target / square-off react at tick
+    speed — important for scalping.
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ from ..models import (
     Trade,
 )
 from ..risk.manager import RiskManager
+from ..storage.journal import Journal, NullJournal
 from ..strategies.base import Strategy
 
 log = logging.getLogger(__name__)
@@ -44,7 +51,9 @@ class TradingEngine:
         risk: RiskManager,
         settings: Settings,
         instrument: Instrument,
+        journal: Journal | None = None,
     ):
+        self.journal: Journal = journal or NullJournal()
         self.broker = broker
         self.strategy = strategy
         self.risk = risk
@@ -64,9 +73,7 @@ class TradingEngine:
         session = self.settings.session
         past_square_off = self._intraday and ts.time() >= session.square_off_at
 
-        if self._pending is not None:
-            signal, self._pending = self._pending, None
-            self._execute_signal(ts, signal, o)
+        self.execute_pending(ts, o)
 
         if self.position is not None and past_square_off:
             self._exit(ts, o, "square_off")
@@ -80,9 +87,36 @@ class TradingEngine:
         if signals_enabled and not past_square_off:
             side = self.position.side if self.position else 0
             self._pending = self.strategy.on_bar(bar, side)
+            if self._pending is not None:
+                self.journal.on_signal(ts, self.instrument.symbol, self._pending)
 
-        open_pnl = self.position.unrealized_pnl(c) if self.position else 0.0
-        self.equity_curve.append((ts, self.risk.capital + self.realized_pnl + open_pnl))
+        self.equity_curve.append((ts, self.equity(c)))
+
+    def equity(self, price: float) -> float:
+        open_pnl = self.position.unrealized_pnl(price) if self.position else 0.0
+        return self.risk.capital + self.realized_pnl + open_pnl
+
+    @property
+    def has_pending(self) -> bool:
+        return self._pending is not None
+
+    def execute_pending(self, ts: datetime, price: float) -> None:
+        if self._pending is not None:
+            signal, self._pending = self._pending, None
+            self._execute_signal(ts, signal, price)
+
+    def on_tick(self, ts: datetime, price: float) -> None:
+        """Tick-level exits: square-off, stop-loss/target, daily loss."""
+        if self.position is None:
+            return
+        if self._intraday and ts.time() >= self.settings.session.square_off_at:
+            self._exit(ts, price, "square_off")
+            return
+        self._check_exit_levels(ts, price, price, price)
+        if self.position is not None and self.risk.daily_loss_reached(
+            self.position.unrealized_pnl(price)
+        ):
+            self._exit(ts, price, "daily_loss_limit")
 
     def finish(self, ts: datetime, last_price: float) -> None:
         """Close anything still open (end of backtest / shutdown)."""
@@ -121,7 +155,8 @@ class TradingEngine:
             log.info("%s: position size is 0, skipping", ts)
             return
 
-        result = self.broker.place_order(
+        result = self._send(
+            ts,
             OrderRequest(
                 self.instrument,
                 Side.BUY if side > 0 else Side.SELL,
@@ -129,7 +164,7 @@ class TradingEngine:
                 product=self.settings.product,
                 tag=reason,
             ),
-            ref_price=price,
+            price,
         )
         if result.status is not OrderStatus.COMPLETE:
             log.warning("%s: entry order not filled (%s) %s", ts, result.status.value, result.message)
@@ -154,7 +189,8 @@ class TradingEngine:
         pos = self.position
         if pos is None:
             return
-        result = self.broker.place_order(
+        result = self._send(
+            ts,
             OrderRequest(
                 pos.instrument,
                 Side.SELL if pos.side > 0 else Side.BUY,
@@ -162,7 +198,7 @@ class TradingEngine:
                 product=self.settings.product,
                 tag=reason,
             ),
-            ref_price=price,
+            price,
         )
         if result.status is not OrderStatus.COMPLETE:
             log.error("%s: EXIT ORDER NOT FILLED (%s) %s — position still open",
@@ -181,11 +217,17 @@ class TradingEngine:
             charges=round(pos.entry_charges + result.charges, 2),
         )
         self.trades.append(trade)
+        self.journal.on_trade(trade)
         self.realized_pnl += trade.net_pnl
         self.position = None
         self.risk.record_exit(ts, trade.net_pnl)
         log.info("%s EXIT %s @ %.2f net %.2f (%s)", ts, trade.direction,
                  trade.exit_price, trade.net_pnl, reason)
+
+    def _send(self, ts: datetime, request: OrderRequest, ref_price: float):
+        result = self.broker.place_order(request, ref_price=ref_price)
+        self.journal.on_order(ts, request, result, ref_price)
+        return result
 
     def _check_exit_levels(self, ts: datetime, o: float, h: float, l: float) -> None:
         pos = self.position

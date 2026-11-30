@@ -30,6 +30,15 @@ def load_scrip_master(cache_file: Path = CACHE_FILE, max_age_hours: float = 12) 
         return json.load(fh)
 
 
+def _segment(instrument_type: str) -> str:
+    t = (instrument_type or "").upper()
+    if t.startswith("FUT"):
+        return "FUT"
+    if t.startswith("OPT"):
+        return "OPT"
+    return "EQ"
+
+
 def instrument_from_record(rec: dict) -> Instrument:
     tick_paise = float(rec.get("tick_size") or 5)
     return Instrument(
@@ -38,6 +47,7 @@ def instrument_from_record(rec: dict) -> Instrument:
         exchange=rec["exch_seg"],
         lot_size=max(1, int(float(rec.get("lotsize") or 1))),
         tick_size=tick_paise / 100,
+        segment=_segment(rec.get("instrumenttype", "")),
     )
 
 

@@ -15,6 +15,10 @@ venv/
 logs/
 state/
 data/cache/
+data/ticks/
+data/ticks_synthetic/
+data/*.db
+data/*.csv
 output/
 
 # Editors / OS

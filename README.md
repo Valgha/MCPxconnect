@@ -17,8 +17,11 @@ trading_bot/
   strategies/        Strategy interface + ema_crossover example + registry
   risk/              RiskManager (sizing, daily limits) + file-based KillSwitch
   execution/         TradingEngine — same code path for backtest, paper and live
-  backtest/          Backtest runner + metrics
-config/settings.yaml capital, session times, risk limits, costs, strategy
+  execution/live_runner.py  tick-driven runner for paper trading and tick replay
+  backtest/          Backtest runner, metrics, out-of-sample split, stress tests
+  feed/              Angel One WebSocket v2 feed, candle builder, tick recorder, replay
+  storage/           SQLite journal (runs, signals, orders, trades, equity) + views
+config/settings.yaml capital, session times, risk limits, costs, feed, strategy
 tests/               pytest suite
 ```
 
@@ -35,17 +38,37 @@ copy .env.example .env                     # then fill in your credentials
 ## Commands
 
 ```powershell
-python -m trading_bot backtest --synthetic-days 30          # demo on random data
-python -m trading_bot check-login                           # verify Angel One credentials (read-only)
-python -m trading_bot fetch-candles --symbol SBIN-EQ --start 2026-06-01 --end 2026-11-28
-python -m trading_bot backtest --csv data\SBIN-EQ_FIVE_MINUTE.csv --symbol SBIN-EQ
+# research
+python -m trading_bot backtest --synthetic-days 30                      # demo on random 1-min data
+python -m trading_bot check-login                                       # verify credentials (read-only)
+python -m trading_bot fetch-candles --symbol SBIN-EQ --start 2026-09-01 --end 2026-11-28
+python -m trading_bot backtest --csv data\SBIN-EQ_ONE_MINUTE.csv --symbol SBIN-EQ --oos 0.3 --stress
+python -m trading_bot backtest --csv <file> --segment OPT               # use the options cost model
+
+# paper trading (live ticks, simulated fills, no real orders)
+python -m trading_bot paper --symbols SBIN-EQ RELIANCE-EQ
+python -m trading_bot replay --ticks data\ticks\2026-12-01              # re-run a recorded day
+python -m trading_bot replay                                            # synthetic ticks demo
+
+# results & control
+python -m trading_bot runs                                              # recent runs from the database
 python -m trading_bot status
-python -m trading_bot kill --reason "manual stop"           # block all new entries
+python -m trading_bot kill --reason "manual stop"                       # block all new entries
 python -m trading_bot resume
 pytest
 ```
 
-Backtests write `trades.csv` and `equity.csv` to `output/`.
+Every backtest/replay/paper session is recorded in `data/bot.db` (tables `runs`, `signals`,
+`orders`, `trades`, `equity`; views `daily_pnl`, `run_summary`). Backtests also write CSVs to `output/`.
+
+## Is a strategy profitable? (scalping checklist)
+
+1. **Backtest** on 1-minute data with `--oos 0.3`: it must be profitable on the out-of-sample days,
+   not just the in-sample days it was tuned on.
+2. **`--stress`**: still profitable with slippage x2, charges x2, and each parameter ±20%.
+   Watch `charges_pct_of_gross` and `avg_breakeven_move_pct` — for scalping, costs are the enemy.
+3. **Paper trade** 2–4 weeks (`paper`). Ticks are recorded to `data/ticks/`; `replay` re-runs them.
+4. **Small live** — compare live fills/slippage (`orders.slippage`) with paper.
 
 ## How the engine works
 
@@ -76,7 +99,10 @@ Subclass `Strategy` in `trading_bot/strategies/`, implement `prepare()` (indicat
 
 - [x] Milestone 1 — core: config, broker interface + mock, Angel One adapter, strategy interface,
       risk manager + kill switch, engine, backtester, CLI, tests
-- [ ] Milestone 2 — live data (SmartAPI WebSocket v2), candle builder, paper-trading runner
-- [ ] Milestone 3 — live order lifecycle (order updates, broker-side SL orders, reconciliation)
-- [ ] Milestone 4 — MCP server (status, P&L, positions, pause/resume) with auth and audit log
-- [ ] Your strategies
+- [x] Milestone 2 — segment cost models (EQ intraday/delivery, FUT, OPT), SQLite journal,
+      out-of-sample + stress tests, WebSocket v2 tick feed, candle builder, tick recording,
+      paper trading and tick replay with tick-level SL/target/square-off
+- [ ] Milestone 3 — Metabase dashboards + live control panel (positions, P&L, kill switch)
+- [ ] Milestone 4 — live order lifecycle (broker-side SL orders, fill tracking, reconciliation, order-rate cap)
+- [ ] Milestone 5 — MCP server (status, P&L, positions, pause/resume) with auth and audit log
+- [ ] Your scalping strategies

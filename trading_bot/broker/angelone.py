@@ -39,7 +39,16 @@ class AngelOneBroker(Broker):
         self.live_enabled = live_enabled
         self._api = None
         self._refresh_token: str | None = None
+        self.jwt_token: str | None = None
         self.feed_token: str | None = None
+
+    @property
+    def api_key(self) -> str:
+        return self._creds.api_key
+
+    @property
+    def client_code(self) -> str:
+        return self._creds.client_code
 
     # ---- session -------------------------------------------------------
     def connect(self) -> None:
@@ -58,6 +67,7 @@ class AngelOneBroker(Broker):
             msg = (resp or {}).get("message", "unknown error")
             raise BrokerError(f"Angel One login failed: {msg}")
         self._refresh_token = resp["data"].get("refreshToken")
+        self.jwt_token = resp["data"].get("jwtToken")
         self.feed_token = self._api.getfeedToken()
         log.info("Logged in to Angel One (live orders %s)", "ENABLED" if self.live_enabled else "disabled")
 

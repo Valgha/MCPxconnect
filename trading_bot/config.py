@@ -71,10 +71,33 @@ class RiskConfig:
 
 @dataclass(frozen=True)
 class CostConfig:
+    """Transaction-cost settings. Per-segment statutory rates live in broker/costs.py and
+    can be overridden per segment via `overrides` (e.g. {"OPT": {"stt_sell_pct": 0.15}})."""
+
     brokerage_per_order: float = 20.0
-    brokerage_pct: float = 0.03
-    statutory_pct: float = 0.04
     slippage_pct: float = 0.02
+    gst_pct: float = 18.0
+    sebi_per_crore: float = 10.0
+    multiplier: float = 1.0          # scales all charges (stress tests)
+    overrides: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FeedConfig:
+    symbols: tuple[str, ...] = ()
+    candle_seconds: int = 60
+    record_ticks: bool = True
+    warmup_days: int = 3
+
+    def __post_init__(self) -> None:
+        if self.candle_seconds < 1:
+            raise ConfigError("feed.candle_seconds must be >= 1")
+
+    @classmethod
+    def from_dict(cls, data: dict | None) -> "FeedConfig":
+        data = dict(data or {})
+        data["symbols"] = tuple(str(s).upper() for s in data.get("symbols") or ())
+        return cls(**data)
 
 
 @dataclass(frozen=True)
@@ -94,7 +117,10 @@ class Settings:
     risk: RiskConfig = field(default_factory=RiskConfig)
     costs: CostConfig = field(default_factory=CostConfig)
     strategy: StrategyConfig = field(default_factory=StrategyConfig)
+    feed: FeedConfig = field(default_factory=FeedConfig)
     kill_switch_file: Path = ROOT / "state" / "KILL_SWITCH"
+    db_path: Path = ROOT / "data" / "bot.db"
+    tick_dir: Path = ROOT / "data" / "ticks"
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -107,9 +133,11 @@ class Settings:
     @classmethod
     def from_dict(cls, data: dict) -> "Settings":
         strategy = data.get("strategy") or {}
-        kill_switch = Path(data.get("kill_switch_file", "state/KILL_SWITCH"))
-        if not kill_switch.is_absolute():
-            kill_switch = ROOT / kill_switch
+
+        def _path(key: str, default: str) -> Path:
+            p = Path(data.get(key, default))
+            return p if p.is_absolute() else ROOT / p
+
         return cls(
             mode=str(data.get("mode", "backtest")).lower(),
             capital=float(data.get("capital", 100000)),
@@ -123,7 +151,10 @@ class Settings:
                 name=strategy.get("name", "ema_crossover"),
                 params=dict(strategy.get("params") or {}),
             ),
-            kill_switch_file=kill_switch,
+            feed=FeedConfig.from_dict(data.get("feed")),
+            kill_switch_file=_path("kill_switch_file", "state/KILL_SWITCH"),
+            db_path=_path("db_path", "data/bot.db"),
+            tick_dir=_path("tick_dir", "data/ticks"),
         )
 
 

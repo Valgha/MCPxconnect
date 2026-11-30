@@ -5,39 +5,207 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from .config import ConfigError, ROOT, live_trading_confirmed, load_credentials, load_settings
+import pandas as pd
+
+from .config import ConfigError, ROOT, Settings, live_trading_confirmed, load_credentials, load_settings
 from .logging_setup import setup_logging
+from .models import Instrument
 from .risk.kill_switch import KillSwitch
 
+HEADLINE = ["trades", "net_pnl", "gross_pnl", "total_charges", "charges_pct_of_gross",
+            "win_rate_pct", "expectancy", "profit_factor", "max_drawdown",
+            "avg_hold_minutes", "avg_breakeven_move_pct", "profitable_days_pct",
+            "sharpe_daily_annualized"]
 
-def _cmd_backtest(args: argparse.Namespace) -> int:
+
+def _print_metrics(title: str, metrics: dict) -> None:
+    print(f"\n== {title} ==")
+    print(json.dumps(metrics, indent=2, default=str))
+
+
+def _strategy_from(settings: Settings, name: str | None) -> tuple[str, dict]:
+    name = name or settings.strategy.name
+    params = settings.strategy.params if name == settings.strategy.name else {}
+    return name, params
+
+
+def _record_backtest(settings, mode, name, params, candles, instrument, label, use_db):
     from .backtest import run_backtest
-    from .data.historical import generate_synthetic_candles, load_csv
-    from .models import Instrument
+    from .storage import SqliteJournal, new_run_id
     from .strategies import create_strategy
 
+    journal = None
+    if use_db:
+        journal = SqliteJournal(settings.db_path, new_run_id(mode), autocommit_every=500)
+        journal.start_run(mode, name, params, [instrument.symbol],
+                          candles.index[0].to_pydatetime(), candles.index[-1].to_pydatetime(), label)
+    result = run_backtest(candles, create_strategy(name, params), settings, instrument, journal)
+    if journal is not None:
+        journal.write_equity_series(list(zip(result.equity.index.to_pydatetime(), result.equity.values)))
+        journal.end_run(result.metrics)
+        journal.close()
+        print(f"Saved to database as run {journal.run_id}")
+    return result
+
+
+# ---- commands --------------------------------------------------------------
+def _cmd_backtest(args: argparse.Namespace) -> int:
+    from .backtest import run_stress, split_by_days
+    from .data.historical import generate_synthetic_candles, load_csv
+
     settings = load_settings(args.config)
-    name = args.strategy or settings.strategy.name
-    params = settings.strategy.params if name == settings.strategy.name else {}
-    strategy = create_strategy(name, params)
+    name, params = _strategy_from(settings, args.strategy)
 
     if args.csv:
         candles = load_csv(args.csv)
         symbol = args.symbol or "CSV"
     else:
-        candles = generate_synthetic_candles(days=args.synthetic_days, seed=args.seed)
+        candles = generate_synthetic_candles(days=args.synthetic_days, seed=args.seed,
+                                             interval_minutes=args.synthetic_minutes)
         symbol = "SYNTH"
-
-    instrument = Instrument(symbol=symbol, token="0", exchange=settings.exchange)
-    result = run_backtest(candles, strategy, settings, instrument)
-
-    print(f"\nBacktest: {strategy.name} {strategy.params}")
+    instrument = Instrument(symbol=symbol, token="0", exchange=settings.exchange, segment=args.segment)
+    print(f"Strategy: {name} {params}")
     print(f"Data: {symbol}, {len(candles)} candles, {candles.index[0]} -> {candles.index[-1]}")
-    print(json.dumps(result.metrics, indent=2, default=str))
+
+    use_db = not args.no_db
+    if args.oos:
+        is_df, oos_df = split_by_days(candles, args.oos)
+        r_is = _record_backtest(settings, "backtest", name, params, is_df, instrument,
+                                f"{args.label or ''} in-sample".strip(), use_db)
+        r_oos = _record_backtest(settings, "backtest_oos", name, params, oos_df, instrument,
+                                 f"{args.label or ''} out-of-sample".strip(), use_db)
+        table = pd.DataFrame({"in_sample": {k: r_is.metrics[k] for k in HEADLINE},
+                              "out_of_sample": {k: r_oos.metrics[k] for k in HEADLINE}})
+        print(f"\nIn-sample: {is_df.index[0].date()} -> {is_df.index[-1].date()}   "
+              f"Out-of-sample: {oos_df.index[0].date()} -> {oos_df.index[-1].date()}")
+        print(table.to_string())
+        result = r_oos
+    else:
+        result = _record_backtest(settings, "backtest", name, params, candles, instrument,
+                                  args.label, use_db)
+        _print_metrics("Backtest", result.metrics)
+        monthly = result.monthly_pnl()
+        if len(monthly) > 1:
+            print("\nMonthly net P&L:\n" + monthly.round(2).to_string())
+
+    if args.stress:
+        print("\n== Stress tests (full data) ==")
+        print(run_stress(candles, name, params, settings, instrument).to_string())
+
     out = result.save(args.out or ROOT / "output" / f"backtest_{datetime.now():%Y%m%d_%H%M%S}")
-    print(f"Trades and equity curve saved to {out}")
+    print(f"\nCSV files saved to {out}")
+    return 0
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    from .broker.mock import MockBroker
+    from .execution.live_runner import LiveRunner
+    from .feed.replay import ReplayTickSource, generate_synthetic_ticks
+    from .storage import SqliteJournal, new_run_id
+
+    settings = load_settings(args.config)
+    name, params = _strategy_from(settings, args.strategy)
+    if args.ticks:
+        paths = args.ticks
+    else:
+        synth_dir = ROOT / "data" / "ticks_synthetic"
+        paths = [generate_synthetic_ticks(synth_dir, day=d.strftime("%Y-%m-%d"), seed=i + 1)
+                 for i, d in enumerate(pd.bdate_range("2026-01-05", periods=args.synthetic_days))]
+        print(f"Generated {len(paths)} synthetic tick day(s) in {synth_dir}")
+
+    source = ReplayTickSource(paths)
+    tokens = source.tokens()
+    instruments = [Instrument(s, tokens[s], settings.exchange, segment=args.segment)
+                   for s in source.symbols]
+
+    journal = None
+    if not args.no_db:
+        journal = SqliteJournal(settings.db_path, new_run_id("replay"), autocommit_every=500)
+        journal.start_run("replay", name, params, source.symbols, label=args.label)
+    runner = LiveRunner(settings, name, params, instruments, MockBroker(settings.costs),
+                        KillSwitch(None), journal=journal)
+    print(f"Replaying ticks for {', '.join(source.symbols)} with {name} {params}")
+    metrics = runner.run_replay(source)
+    if journal is not None:
+        journal.end_run(metrics)
+        journal.close()
+        print(f"Saved to database as run {journal.run_id}")
+    _print_metrics("Replay", metrics)
+    return 0
+
+
+def _parse_symbol(spec: str, default_exchange: str) -> tuple[str, str]:
+    if ":" in spec:
+        exch, sym = spec.split(":", 1)
+        return exch.upper(), sym.upper()
+    return default_exchange, spec.upper()
+
+
+def _cmd_paper(args: argparse.Namespace) -> int:
+    from .broker.angelone import AngelOneBroker
+    from .broker.mock import MockBroker
+    from .data.instruments import find_instrument
+    from .execution.live_runner import SECONDS_TO_INTERVAL, LiveRunner
+    from .feed.angel_ws import AngelTickFeed
+    from .feed.recorder import TickRecorder
+    from .storage import SqliteJournal, new_run_id
+
+    settings = load_settings(args.config)
+    name, params = _strategy_from(settings, args.strategy)
+    specs = args.symbols or list(settings.feed.symbols)
+    if not specs:
+        raise ConfigError("No symbols: set feed.symbols in settings.yaml or pass --symbols")
+    instruments = [find_instrument(sym, exch) for exch, sym in
+                   (_parse_symbol(s, settings.exchange) for s in specs)]
+
+    angel = AngelOneBroker(load_credentials(), live_enabled=False)  # data only
+    angel.connect()
+    journal = SqliteJournal(settings.db_path, new_run_id("paper"))
+    journal.start_run("paper", name, params, [i.symbol for i in instruments], label=args.label)
+    recorder = TickRecorder(settings.tick_dir) if settings.feed.record_ticks else None
+    runner = LiveRunner(settings, name, params, instruments, MockBroker(settings.costs),
+                        KillSwitch(settings.kill_switch_file), journal=journal, recorder=recorder)
+
+    interval = SECONDS_TO_INTERVAL.get(settings.feed.candle_seconds)
+    if interval:
+        now = datetime.now()
+        for inst in instruments:
+            hist = angel.get_candles(inst, interval,
+                                     now - timedelta(days=settings.feed.warmup_days + 4), now)
+            if not hist.empty:
+                runner.preload_history(inst.symbol, hist[hist.index < now.replace(second=0, microsecond=0)])
+    else:
+        print(f"No historical interval for {settings.feed.candle_seconds}s candles; "
+              "indicators warm up from live ticks")
+
+    sq = settings.session.square_off_at
+    stop_at = (datetime.strptime(args.stop_at, "%H:%M").time() if args.stop_at
+               else (datetime.combine(datetime.today(), sq) + timedelta(minutes=5)).time())
+    try:
+        metrics = runner.run_live(AngelTickFeed(angel, instruments), stop_at)
+    finally:
+        angel.close()
+    journal.end_run(metrics)
+    journal.close()
+    _print_metrics(f"Paper session {journal.run_id}", metrics)
+    return 0
+
+
+def _cmd_runs(args: argparse.Namespace) -> int:
+    import sqlite3
+
+    settings = load_settings(args.config)
+    if not settings.db_path.exists():
+        print("No database yet - run a backtest first.")
+        return 0
+    with sqlite3.connect(settings.db_path) as conn:
+        df = pd.read_sql_query(
+            "SELECT run_id, mode, strategy, symbols, label, trades, net_pnl, charges,"
+            " win_rate_pct, expectancy, avg_hold_seconds FROM run_summary"
+            " ORDER BY started_at DESC LIMIT ?", conn, params=(args.limit,))
+    print(df.to_string(index=False) if not df.empty else "No runs recorded.")
     return 0
 
 
@@ -47,21 +215,23 @@ def _cmd_fetch_candles(args: argparse.Namespace) -> int:
     from .data.instruments import find_instrument
 
     settings = load_settings(args.config)
-    instrument = find_instrument(args.symbol, args.exchange or settings.exchange)
+    exch, sym = _parse_symbol(args.symbol, args.exchange or settings.exchange)
+    instrument = find_instrument(sym, exch)
+    interval = args.interval or settings.timeframe
     broker = AngelOneBroker(load_credentials(), live_enabled=False)
     broker.connect()
     try:
         df = broker.get_candles(
-            instrument,
-            args.interval or settings.timeframe,
+            instrument, interval,
             datetime.strptime(args.start, "%Y-%m-%d").replace(hour=9, minute=15),
             datetime.strptime(args.end, "%Y-%m-%d").replace(hour=15, minute=30),
         )
     finally:
         broker.close()
-    out = args.out or ROOT / "data" / f"{instrument.symbol}_{args.interval or settings.timeframe}.csv"
+    out = args.out or ROOT / "data" / f"{instrument.symbol}_{interval}.csv"
     save_csv(df, out)
-    print(f"Saved {len(df)} candles for {instrument.symbol} (token {instrument.token}) to {out}")
+    print(f"Saved {len(df)} candles for {instrument.symbol} (token {instrument.token}, "
+          f"segment {instrument.segment}) to {out}")
     return 0
 
 
@@ -89,6 +259,9 @@ def _cmd_status(args: argparse.Namespace) -> int:
     print(f"Live orders enabled: {settings.mode == 'live' and live_trading_confirmed()}")
     print(f"Kill switch: {'ACTIVE - ' + str(ks.reason) if ks.active else 'off'}")
     print(f"Strategy: {settings.strategy.name} {settings.strategy.params}")
+    print(f"Feed symbols: {list(settings.feed.symbols) or '(none)'}; "
+          f"candles: {settings.feed.candle_seconds}s")
+    print(f"Database: {settings.db_path}")
     return 0
 
 
@@ -111,20 +284,47 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", help="path to settings.yaml (default: config/settings.yaml)")
     parser.add_argument("--log-level", default="INFO")
     sub = parser.add_subparsers(dest="command", required=True)
+    segments = ["EQ", "FUT", "OPT"]
 
-    bt = sub.add_parser("backtest", help="backtest a strategy on CSV or synthetic data")
+    bt = sub.add_parser("backtest", help="backtest a strategy on CSV or synthetic candles")
     bt.add_argument("--strategy", help="strategy name (default: from config)")
     bt.add_argument("--csv", help="OHLCV CSV with a timestamp column")
     bt.add_argument("--symbol", help="label for CSV data")
+    bt.add_argument("--segment", choices=segments, default="EQ", help="cost model to use")
     bt.add_argument("--synthetic-days", type=int, default=30)
+    bt.add_argument("--synthetic-minutes", type=int, default=1, help="synthetic candle size")
     bt.add_argument("--seed", type=int, default=42)
-    bt.add_argument("--out", help="output folder for trades.csv / equity.csv")
+    bt.add_argument("--oos", type=float, help="out-of-sample fraction of days, e.g. 0.3")
+    bt.add_argument("--stress", action="store_true", help="also run cost/slippage/param stress tests")
+    bt.add_argument("--label", help="note stored with the run")
+    bt.add_argument("--no-db", action="store_true", help="don't record to the database")
+    bt.add_argument("--out", help="output folder for CSV files")
     bt.set_defaults(func=_cmd_backtest)
 
+    rp = sub.add_parser("replay", help="paper-trade recorded (or synthetic) ticks")
+    rp.add_argument("--ticks", nargs="+", help="tick CSV files or folders (default: synthetic)")
+    rp.add_argument("--synthetic-days", type=int, default=3)
+    rp.add_argument("--strategy")
+    rp.add_argument("--segment", choices=segments, default="EQ")
+    rp.add_argument("--label")
+    rp.add_argument("--no-db", action="store_true")
+    rp.set_defaults(func=_cmd_replay)
+
+    pp = sub.add_parser("paper", help="paper-trade live Angel One ticks (no real orders)")
+    pp.add_argument("--symbols", nargs="+", help="e.g. SBIN-EQ or NFO:<symbol> (default: feed.symbols)")
+    pp.add_argument("--strategy")
+    pp.add_argument("--stop-at", help="HH:MM to stop (default: square-off + 5 min)")
+    pp.add_argument("--label")
+    pp.set_defaults(func=_cmd_paper)
+
+    rn = sub.add_parser("runs", help="list recorded runs from the database")
+    rn.add_argument("--limit", type=int, default=20)
+    rn.set_defaults(func=_cmd_runs)
+
     fc = sub.add_parser("fetch-candles", help="download historical candles from Angel One")
-    fc.add_argument("--symbol", required=True, help="e.g. SBIN-EQ")
+    fc.add_argument("--symbol", required=True, help="e.g. SBIN-EQ or NFO:<symbol>")
     fc.add_argument("--exchange")
-    fc.add_argument("--interval", help="e.g. FIVE_MINUTE (default: config timeframe)")
+    fc.add_argument("--interval", help="e.g. ONE_MINUTE (default: config timeframe)")
     fc.add_argument("--start", required=True, help="YYYY-MM-DD")
     fc.add_argument("--end", required=True, help="YYYY-MM-DD")
     fc.add_argument("--out")

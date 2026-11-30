@@ -8,7 +8,7 @@ import logging
 from ..config import CostConfig
 from ..models import Instrument, OrderRequest, OrderResult, OrderStatus, Side
 from .base import Broker
-from .costs import order_charges
+from .costs import order_charges, segment_key
 
 log = logging.getLogger(__name__)
 
@@ -46,7 +46,8 @@ class MockBroker(Broker):
         slip = base * self.costs.slippage_pct / 100
         fill = base + slip if request.side is Side.BUY else base - slip
         fill = _round_to_tick(fill, request.instrument.tick_size)
-        charges = order_charges(fill * request.quantity, self.costs)
+        key = segment_key(request.instrument.segment, request.product)
+        charges = order_charges(fill * request.quantity, request.side, key, self.costs).total
 
         signed = request.quantity if request.side is Side.BUY else -request.quantity
         sym = request.instrument.symbol

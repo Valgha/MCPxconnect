@@ -13,7 +13,7 @@ def no_cost_settings() -> Settings:
         capital=100000,
         risk=RiskConfig(risk_per_trade_pct=1.0, max_daily_loss=5000, max_trades_per_day=10,
                         max_open_positions=1, max_position_value_pct=100),
-        costs=CostConfig(brokerage_per_order=0, brokerage_pct=0, statutory_pct=0, slippage_pct=0),
+        costs=CostConfig(brokerage_per_order=0, slippage_pct=0, multiplier=0),
         strategy=StrategyConfig(),
     )
 
