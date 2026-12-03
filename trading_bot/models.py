@@ -89,6 +89,11 @@ class Position:
     stop_loss: float | None = None
     target: float | None = None
     entry_charges: float = 0.0
+    trail_distance: float | None = None
+    best_close: float | None = None
+    max_bars: int | None = None
+    bars_held: int = 0
+    tags: str = ""
 
     def unrealized_pnl(self, price: float) -> float:
         return (price - self.entry_price) * self.quantity * self.side
@@ -105,6 +110,7 @@ class Trade:
     exit_price: float
     exit_reason: str
     charges: float
+    tags: str = ""            # e.g. "gate:pass edge/cost=4.2"
 
     @property
     def gross_pnl(self) -> float:

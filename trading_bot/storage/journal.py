@@ -120,6 +120,19 @@ FROM runs r LEFT JOIN trades t ON t.run_id = r.run_id GROUP BY r.run_id;
 """
 
 
+MIGRATIONS = [  # (table, column, type) added after the first release
+    ("trades", "tags", "TEXT"),
+]
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    for table, column, ctype in MIGRATIONS:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ctype}")
+    conn.commit()
+
+
 def new_run_id(mode: str) -> str:
     return f"{mode}-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
 
@@ -144,11 +157,19 @@ class NullJournal:
 
 
 class SqliteJournal:
-    def __init__(self, db_path: str | Path, run_id: str, autocommit_every: int = 1):
+    def __init__(self, db_path: str | Path, run_id: str, autocommit_every: int = 1,
+                 share_with: "SqliteJournal | None" = None):
+        """`share_with`: reuse another journal's connection (several runs written from one
+        process — separate connections would lock each other out)."""
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.executescript(SCHEMA)
+        self._owns_conn = share_with is None
+        if share_with is not None:
+            self.conn = share_with.conn
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(self.db_path)
+            self.conn.executescript(SCHEMA)
+            migrate(self.conn)
         self.run_id = run_id
         self._pending_writes = 0
         self._autocommit_every = max(1, autocommit_every)
@@ -176,7 +197,8 @@ class SqliteJournal:
 
     def close(self) -> None:
         self.conn.commit()
-        self.conn.close()
+        if self._owns_conn:
+            self.conn.close()
 
     # ---- events --------------------------------------------------------
     def _wrote(self) -> None:
@@ -212,12 +234,13 @@ class SqliteJournal:
     def on_trade(self, trade: Trade) -> None:
         self.conn.execute(
             "INSERT INTO trades (run_id, symbol, direction, quantity, entry_time, entry_price,"
-            " exit_time, exit_price, exit_reason, gross_pnl, charges, net_pnl, holding_seconds)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " exit_time, exit_price, exit_reason, gross_pnl, charges, net_pnl, holding_seconds, tags)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (self.run_id, trade.symbol, trade.direction, trade.quantity,
              _iso(trade.entry_time), trade.entry_price, _iso(trade.exit_time),
              trade.exit_price, trade.exit_reason, round(trade.gross_pnl, 4), trade.charges,
-             round(trade.net_pnl, 4), (trade.exit_time - trade.entry_time).total_seconds()),
+             round(trade.net_pnl, 4), (trade.exit_time - trade.entry_time).total_seconds(),
+             getattr(trade, "tags", "") or None),
         )
         self._wrote()
 

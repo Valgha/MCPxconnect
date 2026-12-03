@@ -59,3 +59,28 @@ def find_instrument(symbol: str, exchange: str = "NSE", records: list[dict] | No
         if rec.get("exch_seg") == exchange and rec.get("symbol", "").upper() == sym:
             return instrument_from_record(rec)
     raise KeyError(f"{symbol} not found on {exchange} (NSE equities look like 'SBIN-EQ')")
+
+
+def nearest_future(name: str, records: list[dict] | None = None, today=None) -> Instrument:
+    """Nearest-expiry index/stock future for an underlying, e.g. "NIFTY" -> NIFTY<date>FUT on NFO,
+    "SENSEX" -> BFO. Expired contracts are skipped."""
+    from datetime import date, datetime
+
+    records = records if records is not None else load_scrip_master()
+    today = today or date.today()
+    target = name.upper()
+    best = None
+    for rec in records:
+        if rec.get("name", "").upper() != target or not str(rec.get("instrumenttype", "")).startswith("FUT"):
+            continue
+        if rec.get("exch_seg") not in ("NFO", "BFO", "MCX"):
+            continue
+        try:
+            expiry = datetime.strptime(rec.get("expiry", ""), "%d%b%Y").date()
+        except ValueError:
+            continue
+        if expiry >= today and (best is None or expiry < best[0]):
+            best = (expiry, rec)
+    if best is None:
+        raise KeyError(f"No live futures contract found for {name}")
+    return instrument_from_record(best[1])

@@ -157,8 +157,12 @@ def run_backtest(
 
     prepared = strategy.prepare(candles.sort_index())
     warmup = strategy.warmup
+    days = prepared.index.normalize()
+    last_of_day = list(days[1:] != days[:-1]) + [False]   # final candle -> engine.finish()
     for i, (ts, bar) in enumerate(prepared.iterrows()):
         engine.on_bar(ts.to_pydatetime(), bar, signals_enabled=i >= warmup)
+        if last_of_day[i]:
+            engine.end_of_day(ts.to_pydatetime(), float(bar["close"]))
 
     last_ts = prepared.index[-1].to_pydatetime()
     engine.finish(last_ts, float(prepared["close"].iloc[-1]))
