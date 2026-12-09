@@ -81,27 +81,66 @@ def build_status(settings: Settings) -> dict:
     if conn is None:
         return out
     try:
-        run_id = (status or {}).get("run_id")
-        if not run_id:
+        run_ids = list((status or {}).get("run_ids") or [])
+        if not run_ids and (status or {}).get("run_id"):
+            run_ids = [status["run_id"]]
+        if not run_ids:
             row = _rows(conn, "SELECT run_id FROM runs WHERE mode IN ('paper','live','replay')"
                               " ORDER BY started_at DESC LIMIT 1")
-            run_id = row[0]["run_id"] if row else None
-        if run_id:
-            summary = _rows(conn, "SELECT * FROM run_summary WHERE run_id = ?", (run_id,))
-            out["current_run"] = summary[0] if summary else {"run_id": run_id}
+            run_ids = [row[0]["run_id"]] if row else []
+        if run_ids:
+            marks = ",".join("?" * len(run_ids))
+            summary = _rows(conn, f"SELECT * FROM run_summary WHERE run_id IN ({marks})", tuple(run_ids))
+            if len(run_ids) == 1:
+                out["current_run"] = summary[0] if summary else {"run_id": run_ids[0]}
+            else:
+                out["current_run"] = {
+                    "run_id": f"{len(run_ids)} strategies",
+                    "trades": sum(s["trades"] or 0 for s in summary),
+                    "net_pnl": round(sum(s["net_pnl"] or 0 for s in summary), 2),
+                }
             out["trades"] = _rows(
                 conn,
-                "SELECT symbol, direction, quantity, entry_time, entry_price, exit_time,"
-                " exit_price, exit_reason, ROUND(net_pnl, 2) AS net_pnl, charges,"
-                " ROUND(holding_seconds) AS holding_seconds"
-                " FROM trades WHERE run_id = ? ORDER BY exit_time DESC LIMIT 30", (run_id,))
+                "SELECT r.strategy, t.symbol, t.direction, t.quantity, t.entry_time, t.entry_price,"
+                " t.exit_time, t.exit_price, t.exit_reason, ROUND(t.net_pnl, 2) AS net_pnl, t.charges,"
+                " ROUND(t.holding_seconds) AS holding_seconds"
+                f" FROM trades t JOIN runs r ON r.run_id = t.run_id WHERE t.run_id IN ({marks})"
+                " ORDER BY t.exit_time DESC LIMIT 40", tuple(run_ids))
         out["runs"] = _rows(
             conn,
             "SELECT run_id, mode, strategy, symbols, label, started_at, trades, net_pnl, charges,"
             " win_rate_pct, expectancy FROM run_summary ORDER BY started_at DESC LIMIT 10")
     finally:
         conn.close()
+    out["scorecard"] = _cached_scorecard(settings)
     return out
+
+
+_SCORECARD_CACHE: dict = {"at": 0.0, "rows": []}
+SCORECARD_TTL = 30.0
+
+
+def _cached_scorecard(settings: Settings) -> list[dict]:
+    """Forward-test scorecard across all paper sessions, refreshed at most every 30 s."""
+    import time as _time
+
+    from ..backtest.forward import scorecard
+
+    now = _time.monotonic()
+    if now - _SCORECARD_CACHE["at"] < SCORECARD_TTL and _SCORECARD_CACHE.get("db") == str(settings.db_path):
+        return _SCORECARD_CACHE["rows"]
+    try:
+        card = scorecard(settings.db_path, modes=("paper", "live"))
+        if card.empty:
+            rows = []
+        else:
+            flat = card.reset_index().astype(object)
+            rows = flat.where(flat.notna(), None).to_dict(orient="records")   # NaN is not valid JSON
+    except Exception as exc:  # noqa: BLE001 — the panel must keep working
+        log.debug("scorecard failed: %s", exc)
+        rows = []
+    _SCORECARD_CACHE.update(at=now, rows=rows, db=str(settings.db_path))
+    return rows
 
 
 def make_handler(settings: Settings, token: str | None, allowed_hosts: set[str]):

@@ -1,0 +1,61 @@
+# Forward-test set: the strategies that held up in the scalping lab
+# (data/research/scalp_20261201_011906/report.md). None passed the overfitting test
+# (deflated Sharpe 0.00), so live paper trading is how we find out which, if any, are real.
+#
+# Every strategy paper-trades independently on the same symbols: its own capital, risk
+# limits, simulated broker and database run. Compare them with:
+#   python -m trading_bot forward-report
+#
+# Numbers here are placeholders for paper trading — set your own before anything real.
+
+defaults:
+  # Paper book per strategy. Each strategy is a separate experiment trading 1 lot, so the panel's
+  # combined figures add the books up (7 x this). It does NOT mean you need this much in your
+  # account: live, you'd run only the winners - but each NIFTY futures lot needs its own margin
+  # (well above 1 lakh; check Angel One's margin calculator).
+  capital: 100000
+  params:
+    lots: 1                  # fixed size: 1 lot per trade
+    min_edge_vs_cost: 3      # cost gate: aim for >= 3x the round-trip cost ...
+    gate_mode: shadow        # ... paper: trade anyway, tag pass/fail; live: set "enforce"
+  risk:
+    max_daily_loss: 25000
+    max_trades_per_day: 10
+    max_open_positions: 2
+
+strategies:
+  - id: donchian_trend_15m
+    strategy: scalp_candidate
+    params: {family: donchian, filter: trend_er, exit: trail1.5, minutes: 15}
+    note: Best futures P&L in the lab; stayed positive with 2x charges and 2x slippage (futures and options).
+
+  - id: donchian_15m
+    strategy: scalp_candidate
+    params: {family: donchian, filter: none, exit: trail1.5, minutes: 15}
+    note: Top-5 out-of-sample (futures and options); stayed positive under options stress.
+
+  - id: orb_30m
+    strategy: scalp_candidate
+    params: {family: orb, filter: none, exit: trail1.5, minutes: 30}
+    note: Opening-range breakout; best out-of-sample options P&L.
+
+  - id: vwap_trend_chop_25m
+    strategy: scalp_candidate
+    params: {family: vwap_trend, filter: chop_er, exit: sl1_tp2.5, minutes: 25}
+    note: Second-best out-of-sample futures P&L, but lost money in-sample - weakest evidence.
+
+  - id: donchian_time_25m
+    strategy: scalp_candidate
+    params: {family: donchian, filter: none, exit: time6_sl1.5, minutes: 25}
+    note: Stayed positive under 2x charges/slippage for futures and options.
+
+  - id: gap_fade_chop_25m
+    strategy: scalp_candidate
+    params: {family: gap_fade, filter: chop_er, exit: time6_sl1.5, minutes: 25}
+    note: Survived futures stress; few trades (needs gap days).
+
+  - id: ema_picked_5m
+    strategy: scalp_candidate
+    params: {family: ema_cross, filter: none, exit: pct, pct_sl: 0.5, pct_tp: 1.0, reverse: true,
+             minutes: 5, regime_min_er: 0.4, cooldown_minutes: 30, daily_loss_limit_pct: 0.5}
+    note: The original bot plus the lab's loss-reduction rules - the baseline to beat.

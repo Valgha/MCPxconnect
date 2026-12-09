@@ -118,13 +118,16 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
     source = ReplayTickSource(paths)
     tokens = source.tokens()
-    instruments = [Instrument(s, tokens[s], settings.exchange, segment=args.segment)
+    instruments = [Instrument(s, tokens[s], settings.exchange, lot_size=args.lot_size, segment=args.segment)
                    for s in source.symbols]
 
     from .monitor import StatusWriter
 
     # Paced replays behave like a live session: shared kill switch, status file, prompt DB writes.
     paced = bool(args.speed)
+    if args.strategy_set:
+        return _run_forward(settings, args, "replay", instruments, paced,
+                            lambda runner: runner.run_replay(source, speed=args.speed))
     journal = None
     run_id = new_run_id("replay")
     if not args.no_db:
@@ -160,6 +163,66 @@ def _parse_symbol(spec: str, default_exchange: str) -> tuple[str, str]:
     return default_exchange, spec.upper()
 
 
+def _resolve_instrument(spec: str, default_exchange: str):
+    """'SBIN-EQ', 'NFO:<trading symbol>', or 'FUT:NIFTY' (nearest-expiry future)."""
+    from .data.instruments import find_instrument, nearest_future
+
+    exch, sym = _parse_symbol(spec, default_exchange)
+    if exch == "FUT":
+        return nearest_future(sym)
+    return find_instrument(sym, exch)
+
+
+def _run_forward(settings, args, mode: str, instruments, live_status: bool, drive,
+                 runner_kwargs: dict | None = None, prepare=None) -> int:
+    """Run every strategy in a strategy set side by side; one database run per strategy."""
+    from .execution.live_runner import LiveRunner
+    from .execution.strategy_set import load_strategy_set
+    from .monitor import StatusWriter
+    from .storage import SqliteJournal, new_run_id
+
+    specs = load_strategy_set(args.strategy_set)
+    group = args.label or f"forward-{datetime.now():%Y-%m-%d}"
+    symbols = [i.symbol for i in instruments]
+    journals: dict[str, SqliteJournal] = {}
+
+    def journal_factory(spec):
+        if getattr(args, "no_db", False):
+            from .storage import NullJournal
+            return NullJournal(), None
+        first = next(iter(journals.values()), None)
+        j = SqliteJournal(settings.db_path, f"{new_run_id(mode)}-{spec.id}",
+                          autocommit_every=1 if live_status else 500, share_with=first)
+        j.start_run(mode, spec.id, {"strategy": spec.name, **spec.params}, symbols, label=group)
+        journals[spec.id] = j
+        return j, j.run_id
+
+    runner = LiveRunner(settings, None, None, instruments, None,
+                        KillSwitch(settings.kill_switch_file if live_status else None),
+                        status_writer=StatusWriter(settings.status_file) if live_status else None,
+                        mode=mode, strategies=specs, journal_factory=journal_factory,
+                        **(runner_kwargs or {}))
+    print(f"Forward test '{group}': {len(specs)} strategies on {', '.join(symbols)}")
+    for s in specs:
+        print(f"  - {s.id}: {runner.books[s.id].label}")
+    if prepare is not None:
+        prepare(runner)
+    metrics = drive(runner)
+    for sid, j in reversed(list(journals.items())):     # connection owner (first) closes last
+        j.end_run(runner.strategy_metrics.get(sid))
+        j.close()
+    table = pd.DataFrame({sid: {k: m.get(k) for k in ("trades", "net_pnl", "gross_pnl", "total_charges",
+                                                       "win_rate_pct", "expectancy", "profit_factor",
+                                                       "max_drawdown")}
+                          for sid, m in runner.strategy_metrics.items()}).T
+    print("\n== Strategies ==")
+    print(table.to_string())
+    print(f"\nAll strategies combined: net {metrics['net_pnl']} over {metrics['trades']} trades")
+    print("Scorecard across sessions: python -m trading_bot forward-report"
+          + (f" --label {group}" if args.label else ""))
+    return 0
+
+
 def _cmd_paper(args: argparse.Namespace) -> int:
     from .broker.angelone import AngelOneBroker
     from .broker.mock import MockBroker
@@ -174,12 +237,36 @@ def _cmd_paper(args: argparse.Namespace) -> int:
     specs = args.symbols or list(settings.feed.symbols)
     if not specs:
         raise ConfigError("No symbols: set feed.symbols in settings.yaml or pass --symbols")
-    instruments = [find_instrument(sym, exch) for exch, sym in
-                   (_parse_symbol(s, settings.exchange) for s in specs)]
+    creds = load_credentials()                                      # fail fast if .env is missing
+    instruments = [_resolve_instrument(s, settings.exchange) for s in specs]
 
-    angel = AngelOneBroker(load_credentials(), live_enabled=False)  # data only
+    angel = AngelOneBroker(creds, live_enabled=False)               # data only
     angel.connect()
     from .monitor import StatusWriter
+
+    sq = settings.session.square_off_at
+    stop_at = (datetime.strptime(args.stop_at, "%H:%M").time() if args.stop_at
+               else (datetime.combine(datetime.today(), sq) + timedelta(minutes=5)).time())
+
+    if args.strategy_set:
+        def preload(runner):
+            now = datetime.now()
+            for inst in instruments:       # 1-minute history; each strategy resamples it
+                hist = angel.get_candles(inst, "ONE_MINUTE",
+                                         now - timedelta(days=settings.feed.warmup_days + 4), now)
+                if not hist.empty:
+                    runner.preload_history(inst.symbol, hist, now=now)
+
+        def drive(runner):
+            try:
+                return runner.run_live(AngelTickFeed(angel, instruments), stop_at)
+            finally:
+                angel.close()
+
+        recorder = TickRecorder(settings.tick_dir) if settings.feed.record_ticks else None
+        return _run_forward(settings, args, "paper", instruments, True, drive,
+                            runner_kwargs={"recorder": recorder, "overrides": _override_view(settings)},
+                            prepare=preload)
 
     journal = SqliteJournal(settings.db_path, new_run_id("paper"))
     journal.start_run("paper", name, params, [i.symbol for i in instruments], label=args.label)
@@ -201,9 +288,6 @@ def _cmd_paper(args: argparse.Namespace) -> int:
         print(f"No historical interval for {settings.feed.candle_seconds}s candles; "
               "indicators warm up from live ticks")
 
-    sq = settings.session.square_off_at
-    stop_at = (datetime.strptime(args.stop_at, "%H:%M").time() if args.stop_at
-               else (datetime.combine(datetime.today(), sq) + timedelta(minutes=5)).time())
     try:
         metrics = runner.run_live(AngelTickFeed(angel, instruments), stop_at)
     finally:
@@ -211,6 +295,79 @@ def _cmd_paper(args: argparse.Namespace) -> int:
     journal.end_run(metrics)
     journal.close()
     _print_metrics(f"Paper session {journal.run_id}", metrics)
+    return 0
+
+
+def _cmd_forward_run(args: argparse.Namespace) -> int:
+    """Paper-trade the strategy set every trading day for N days."""
+    from .execution.schedule import run_days
+
+    settings = load_settings(args.config)
+    start = datetime.strptime(args.start, "%H:%M").time()
+    end = datetime.strptime(args.end, "%H:%M").time()
+    label = args.label or f"forward-{datetime.now():%Y-%m-%d}"
+    load_credentials()                                  # fail now, not at 09:10, if .env is missing
+    print(f"Forward test '{label}': {args.days} trading day(s), {args.start}-{args.end}, "
+          f"symbols {' '.join(args.symbols)}. Keep this window open and the PC awake. Ctrl+C stops.")
+
+    def session(session_end: datetime) -> None:
+        ns = argparse.Namespace(config=args.config, symbols=args.symbols, strategy=None,
+                                strategy_set=args.strategy_set, stop_at=f"{session_end:%H:%M}",
+                                label=label)
+        _cmd_paper(ns)
+
+    def after_day(session_end: datetime) -> None:
+        print(f"\n===== Scorecard after {datetime.now():%a %d %b} =====")
+        _cmd_forward_report(argparse.Namespace(config=args.config, label=label, mode=["paper"],
+                                               min_trades=30, confidence=0.9, max_cost_share=0.5, csv=None))
+        _daily_report(settings, label, session_end.date(), args.report_dir, not args.no_git)
+
+    try:
+        days = run_days(session, args.days, start, end, after_day=after_day)
+    except KeyboardInterrupt:
+        print("\nForward test stopped by user.")
+        return 0
+    print(f"\nForward test finished: {days} trading day(s). Scorecard: "
+          f"python -m trading_bot forward-report --label {label}")
+    return 0
+
+
+def _daily_report(settings: Settings, label: str, day, report_dir: str, commit: bool) -> None:
+    """Write reports/forward/<label>/<day>.md and, if `commit`, commit + push just those files."""
+    from .backtest.daily_report import publish, write_daily_report
+
+    files = write_daily_report(settings.db_path, label, day, Path(report_dir))
+    print(f"Daily report: {files[0]}")
+    if commit:
+        print("Git: " + publish(ROOT, files, f"Forward test {label}: daily report {day.isoformat()}"))
+
+
+def _cmd_daily_report(args: argparse.Namespace) -> int:
+    settings = load_settings(args.config)
+    day = datetime.strptime(args.date, "%Y-%m-%d").date() if args.date else datetime.now().date()
+    _daily_report(settings, args.label, day, args.report_dir, args.commit)
+    return 0
+
+
+def _cmd_forward_report(args: argparse.Namespace) -> int:
+    from .backtest.forward import LEGEND, scorecard
+
+    settings = load_settings(args.config)
+    modes = tuple(args.mode)
+    card = scorecard(settings.db_path, args.label, modes, args.min_trades, args.confidence,
+                     args.max_cost_share)
+    if card.empty:
+        print(f"No {'/'.join(modes)} trades yet" + (f" for label {args.label!r}" if args.label else "")
+              + ". Start one: python -m trading_bot paper --strategy-set --symbols FUT:NIFTY")
+        return 0
+    with pd.option_context("display.width", 250, "display.max_columns", 30):
+        print(card.to_string())
+    print()
+    print(LEGEND.format(min_trades=args.min_trades, confidence=args.confidence,
+                        max_cost=args.max_cost_share))
+    if args.csv:
+        card.to_csv(args.csv)
+        print(f"\nSaved to {args.csv}")
     return 0
 
 
@@ -342,15 +499,23 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--synthetic-days", type=int, default=3)
     rp.add_argument("--speed", type=float,
                     help="replay at N x real time (e.g. 60) and publish live status for the panel")
+    forward_set = str(ROOT / "config" / "forward_test.yaml")
+    reports_dir = str(ROOT / "reports" / "forward")
     rp.add_argument("--strategy")
+    rp.add_argument("--strategy-set", nargs="?", const=forward_set,
+                    help="run every strategy in a set side by side (default set: config/forward_test.yaml)")
     rp.add_argument("--segment", choices=segments, default="EQ")
+    rp.add_argument("--lot-size", type=int, default=1, help="lot size of the replayed instrument")
     rp.add_argument("--label")
     rp.add_argument("--no-db", action="store_true")
     rp.set_defaults(func=_cmd_replay)
 
     pp = sub.add_parser("paper", help="paper-trade live Angel One ticks (no real orders)")
-    pp.add_argument("--symbols", nargs="+", help="e.g. SBIN-EQ or NFO:<symbol> (default: feed.symbols)")
+    pp.add_argument("--symbols", nargs="+",
+                    help="SBIN-EQ, NFO:<trading symbol>, or FUT:NIFTY for the nearest future (default: feed.symbols)")
     pp.add_argument("--strategy")
+    pp.add_argument("--strategy-set", nargs="?", const=forward_set,
+                    help="forward-test every strategy in a set (default set: config/forward_test.yaml)")
     pp.add_argument("--stop-at", help="HH:MM to stop (default: square-off + 5 min)")
     pp.add_argument("--label")
     pp.set_defaults(func=_cmd_paper)
@@ -359,6 +524,35 @@ def build_parser() -> argparse.ArgumentParser:
     pn.add_argument("--host", default="127.0.0.1")
     pn.add_argument("--port", type=int, default=8787)
     pn.set_defaults(func=_cmd_panel)
+
+    fw = sub.add_parser("forward-run", help="paper-trade the strategy set every trading day for N days")
+    fw.add_argument("--symbols", nargs="+", default=["FUT:NIFTY"])
+    fw.add_argument("--days", type=int, default=5)
+    fw.add_argument("--strategy-set", default=forward_set)
+    fw.add_argument("--start", default="09:10", help="login + warm-up time (HH:MM)")
+    fw.add_argument("--end", default="15:20", help="session end (HH:MM), after the 15:15 square-off")
+    fw.add_argument("--label", help="group name for the scorecard (default: forward-<start date>)")
+    fw.add_argument("--report-dir", default=reports_dir, help="where the daily Markdown reports go")
+    fw.add_argument("--no-git", action="store_true",
+                    help="write the daily report but don't commit and push it")
+    fw.set_defaults(func=_cmd_forward_run)
+
+    dr = sub.add_parser("daily-report", help="write one day's forward-test report (Markdown)")
+    dr.add_argument("--label", required=True, help="forward-test group, e.g. forward-2026-12-03")
+    dr.add_argument("--date", help="YYYY-MM-DD (default: today)")
+    dr.add_argument("--report-dir", default=reports_dir)
+    dr.add_argument("--commit", action="store_true", help="also commit and push the report")
+    dr.set_defaults(func=_cmd_daily_report)
+
+    fr = sub.add_parser("forward-report", help="forward-test scorecard: P(edge), costs vs gross, verdicts")
+    fr.add_argument("--label", help="only this forward-test group (default: all)")
+    fr.add_argument("--mode", nargs="+", default=["paper"], choices=["paper", "live", "replay"])
+    fr.add_argument("--min-trades", type=int, default=30)
+    fr.add_argument("--confidence", type=float, default=0.9)
+    fr.add_argument("--max-cost-share", type=float, default=0.5,
+                    help="drop a strategy if charges take this share of its gross profit")
+    fr.add_argument("--csv", help="also save the scorecard to this CSV")
+    fr.set_defaults(func=_cmd_forward_report)
 
     rn = sub.add_parser("runs", help="list recorded runs from the database")
     rn.add_argument("--limit", type=int, default=20)

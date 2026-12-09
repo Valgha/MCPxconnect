@@ -77,6 +77,16 @@ def order_charges(turnover: float, side: Side, key: str, costs: CostConfig) -> C
     return Charges(*(round(x * m, 4) for x in (brokerage, stt, exchange, sebi, stamp, gst)))
 
 
+def round_trip_cost_per_unit(price: float, qty: int, key: str, costs: CostConfig) -> float:
+    """Charges for a buy + sell of `qty` at `price`, plus slippage on both fills, per unit
+    (i.e. in price points: the move a trade needs just to break even)."""
+    qty = max(1, qty)
+    turnover = price * qty
+    charges = (order_charges(turnover, Side.BUY, key, costs).total
+               + order_charges(turnover, Side.SELL, key, costs).total)
+    return charges / qty + 2 * price * costs.slippage_pct / 100
+
+
 def round_trip_breakeven_pct(price: float, qty: int, key: str, costs: CostConfig) -> float:
     """Price move (% of entry) needed just to cover charges on a buy+sell, excluding slippage."""
     turnover = price * qty

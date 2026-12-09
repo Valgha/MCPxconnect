@@ -83,8 +83,35 @@ Every backtest/replay/paper session is recorded in `data/bot.db` (tables `runs`,
    not just the in-sample days it was tuned on.
 2. **`--stress`**: still profitable with slippage x2, charges x2, and each parameter ±20%.
    Watch `charges_pct_of_gross` and `avg_breakeven_move_pct` — for scalping, costs are the enemy.
-3. **Paper trade** 2–4 weeks (`paper`). Ticks are recorded to `data/ticks/`; `replay` re-runs them.
+3. **Forward test** (below) until the scorecard says a strategy is ready — not a fixed number of weeks.
 4. **Small live** — compare live fills/slippage (`orders.slippage`) with paper.
+
+## Forward testing
+
+```powershell
+python -m trading_bot forward-run --days 5 --symbols FUT:NIFTY               # a week, unattended
+python -m trading_bot paper --strategy-set --symbols FUT:NIFTY FUT:SENSEX   # every strategy, side by side
+python -m trading_bot forward-report                                        # scorecard across all sessions
+python -m trading_bot replay --strategy-set --speed 120                     # demo without credentials
+```
+
+* `config/forward_test.yaml` lists the strategies that held up in the scalping lab. Each one paper-trades
+  independently (own candle size, capital, risk limits, journal run). `scalp_candidate` runs the lab's own
+  signal code, and tests check that it reproduces the lab's trades exactly.
+* **Cost gate**: a trade should aim for at least 3× its round-trip cost (charges + slippage). In paper
+  (`gate_mode: shadow`) every signal is still traded and tagged `gate:pass` / `gate:fail`, so the scorecard
+  shows whether the gate helps. Live, set `gate_mode: enforce`.
+* **Scorecard** (`forward-report`, also in the panel): per strategy, net vs gross P&L, the share of gross
+  paid as charges, **P(edge > 0)** — the probability the real net profit per trade is above zero — the trades
+  still needed for confidence, the gate-pass subset, and the lab's expectation for comparison.
+* **Daily reports in git**: after each day `forward-run` writes `reports/forward/<label>/<date>.md` (the
+  day's P&L per strategy, its trades and the running scorecard) plus `scorecard.csv`, then commits *only*
+  those files and pushes the current branch. `--no-git` skips the commit; `daily-report --label L --date D
+  --commit` writes one by hand. Reports hold paper results only, never credentials.
+* **When to go live** (defaults, set your own): at least 30 trades, P(edge) ≥ 90%, charges under 50% of gross,
+  then 1 lot only. Strategies losing after costs, or where charges eat half the gross, are flagged to drop.
+  Using the lab's own numbers, that takes roughly 3–19 weeks of NIFTY trading per strategy *if* the lab's edge
+  is real; lab results were the best of 1000 candidates, so expect less edge and a longer wait.
 
 ## How the engine works
 
@@ -125,6 +152,8 @@ Subclass `Strategy` in `trading_bot/strategies/`, implement `prepare()` (indicat
 - [x] AI supervisor — risk-only overrides wired into the engine, news (RSS) + event calendar,
       briefing pack with rule suggestions, decision log (`python -m trading_bot supervisor ...`,
       see docs/agent_playbook.md)
+- [x] Forward testing — lab strategies in the live engine (exact parity), multi-strategy paper runner,
+      cost gate, P(edge) scorecard (`forward-report`, panel), nearest-future lookup (`FUT:NIFTY`)
 - [ ] ML signal filter/sizer (walk-forward) and with/without-supervisor paper A/B test
 - [ ] Milestone 4 — live order lifecycle (broker-side SL orders, fill tracking, reconciliation, order-rate cap)
 - [ ] Milestone 5 — MCP server (status, P&L, positions, pause/resume) with auth and audit log

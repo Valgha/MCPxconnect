@@ -27,18 +27,21 @@ class CandleBuilder:
     """One builder per instrument. Buckets are aligned to midnight, so 60s candles
     start at :00 seconds and 300s candles at 09:15, 09:20, ..."""
 
-    def __init__(self, seconds: int):
+    def __init__(self, seconds: int, anchor_seconds: int = 0):
+        """`anchor_seconds`: bucket origin after midnight, e.g. 33300 (09:15) so 25-minute
+        candles start 09:15, 09:40, ... like the research data."""
         if seconds < 1:
             raise ValueError("candle seconds must be >= 1")
         self.seconds = seconds
+        self.anchor = anchor_seconds
         self.current: Candle | None = None
         self._last_cum_volume: int | None = None
         self._last_closed_start: datetime | None = None
 
     def bucket_start(self, ts: datetime) -> datetime:
         midnight = ts.replace(hour=0, minute=0, second=0, microsecond=0)
-        elapsed = int((ts - midnight).total_seconds())
-        return midnight + timedelta(seconds=elapsed - elapsed % self.seconds)
+        elapsed = int((ts - midnight).total_seconds()) - self.anchor
+        return midnight + timedelta(seconds=self.anchor + elapsed - elapsed % self.seconds)
 
     def _tick_volume(self, tick: Tick) -> int:
         if tick.qty:
