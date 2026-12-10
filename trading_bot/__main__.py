@@ -402,6 +402,46 @@ def _cmd_runs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_fetch_history(args: argparse.Namespace) -> int:
+    from .broker.angelone import AngelOneBroker
+    from .data.history import SCALP_PRESET, build_csv, download
+    from .data.instruments import find_instrument
+
+    settings = load_settings(args.config)
+    if args.preset == "scalp":
+        targets = SCALP_PRESET
+    elif args.symbol and args.name:
+        targets = [(args.name.upper(), args.symbol)]
+    else:
+        raise ConfigError("Use --preset scalp, or --symbol EXCH:SYMBOL with --name NAME")
+    start = datetime.strptime(args.start, "%Y-%m-%d").date()
+    end = datetime.strptime(args.end, "%Y-%m-%d").date() if args.end else datetime.now().date()
+    root = ROOT / "data" / "history"
+    out_dir = ROOT / "data" / "intraday"
+
+    broker = AngelOneBroker(load_credentials(), live_enabled=False)   # data only
+    broker.connect()
+    try:
+        for name, spec in targets:
+            exch, sym = _parse_symbol(spec, settings.exchange)
+            try:
+                inst = find_instrument(sym, exch)
+            except KeyError as exc:
+                print(f"{name}: {exc} - skipped (check the symbol in Angel One's instrument list)")
+                continue
+            print(f"{name}: {inst.symbol} ({inst.exchange}, token {inst.token}) {start} -> {end}, {args.interval}")
+            download(broker.candles_raw, inst, name, args.interval, start, end, root, progress=print)
+            r = build_csv(name, args.interval, root, out_dir)
+            print(f"{name}: {r.days_ok} days with data, {r.days_empty} empty (holidays), {r.days_error} errors, "
+                  f"{r.rows} bars -> {r.csv}"
+                  + (f"; {len(r.short_days)} short days (see quality.json)" if r.short_days else ""))
+            if r.days_error:
+                print(f"{name}: re-run the same command to retry the {r.days_error} failed days")
+    finally:
+        broker.close()
+    return 0
+
+
 def _cmd_fetch_candles(args: argparse.Namespace) -> int:
     from .broker.angelone import AngelOneBroker
     from .data.historical import save_csv
@@ -566,6 +606,15 @@ def build_parser() -> argparse.ArgumentParser:
     fc.add_argument("--end", required=True, help="YYYY-MM-DD")
     fc.add_argument("--out")
     fc.set_defaults(func=_cmd_fetch_candles)
+
+    fh = sub.add_parser("fetch-history", help="bulk intraday history, one request per day, resumable")
+    fh.add_argument("--preset", choices=["scalp"], help="scalp = NIFTY, SENSEX, INDIA VIX (1-min)")
+    fh.add_argument("--symbol", help="EXCH:SYMBOL as in Angel One's instrument list, e.g. 'NSE:Nifty 50'")
+    fh.add_argument("--name", help="short name for files, e.g. NIFTY")
+    fh.add_argument("--interval", default="ONE_MINUTE")
+    fh.add_argument("--start", default="2021-01-01", help="YYYY-MM-DD")
+    fh.add_argument("--end", help="YYYY-MM-DD (default: today)")
+    fh.set_defaults(func=_cmd_fetch_history)
 
     sub.add_parser("check-login", help="log in to Angel One and show profile/funds (read-only)") \
         .set_defaults(func=_cmd_check_login)

@@ -149,6 +149,16 @@ class AngelOneBroker(Broker):
         return float(data["ltp"])
 
     # ---- history -------------------------------------------------------
+    def candles_raw(self, instrument: Instrument, interval: str, start: datetime, end: datetime) -> dict:
+        """One getCandleData call; returns the untouched API response (for saving as-is)."""
+        return self._require().getCandleData({
+            "exchange": instrument.exchange,
+            "symboltoken": instrument.token,
+            "interval": interval,
+            "fromdate": start.strftime("%Y-%m-%d %H:%M"),
+            "todate": end.strftime("%Y-%m-%d %H:%M"),
+        }) or {}
+
     def get_candles(
         self, instrument: Instrument, interval: str, start: datetime, end: datetime
     ) -> pd.DataFrame:
