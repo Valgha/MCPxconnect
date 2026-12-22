@@ -1,0 +1,3 @@
+strategy,sessions,days,trades,win_rate_pct,gross_pnl,charges,net_pnl,costs_pct_of_gross,expectancy,p_edge,trades_needed,gate_pass_trades,gate_pass_expectancy,max_drawdown,lab_expectancy_per_lot,verdict
+ema_picked_5m,1,1,1,100.0,3308.0,981.0,2328.0,30.0,2327.96,,,1,2327.96,0.0,,collecting data (1/30 trades)
+vwap_trend_chop_25m,1,1,1,0.0,312.0,981.0,-669.0,314.0,-668.67,,,1,-668.67,-669.0,-1122.0,collecting data (1/30 trades)
