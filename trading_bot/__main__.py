@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from .broker.base import BrokerError
 from .config import ConfigError, ROOT, Settings, live_trading_confirmed, load_credentials, load_settings
 from .logging_setup import setup_logging
 from .models import Instrument
@@ -404,7 +405,7 @@ def _cmd_runs(args: argparse.Namespace) -> int:
 
 def _cmd_fetch_history(args: argparse.Namespace) -> int:
     from .broker.angelone import AngelOneBroker
-    from .data.history import SCALP_PRESET, build_csv, download
+    from .data.history import SCALP_PRESET, build_csv, download, last_complete_day
     from .data.instruments import find_instrument
 
     settings = load_settings(args.config)
@@ -415,7 +416,8 @@ def _cmd_fetch_history(args: argparse.Namespace) -> int:
     else:
         raise ConfigError("Use --preset scalp, or --symbol EXCH:SYMBOL with --name NAME")
     start = datetime.strptime(args.start, "%Y-%m-%d").date()
-    end = datetime.strptime(args.end, "%Y-%m-%d").date() if args.end else datetime.now().date()
+    end = datetime.strptime(args.end, "%Y-%m-%d").date() if args.end else last_complete_day()
+    end = min(end, last_complete_day())
     root = ROOT / "data" / "history"
     out_dir = ROOT / "data" / "intraday"
 
@@ -438,7 +440,8 @@ def _cmd_fetch_history(args: argparse.Namespace) -> int:
             if r.days_error:
                 print(f"{name}: re-run the same command to retry the {r.days_error} failed days")
     finally:
-        broker.close()
+        # no logout: it could end other sessions on the same account (e.g. a paper-trading feed)
+        broker.close(logout=False)
     return 0
 
 
@@ -607,7 +610,7 @@ def build_parser() -> argparse.ArgumentParser:
     fc.add_argument("--out")
     fc.set_defaults(func=_cmd_fetch_candles)
 
-    fh = sub.add_parser("fetch-history", help="bulk intraday history, one request per day, resumable")
+    fh = sub.add_parser("fetch-history", help="bulk intraday history, saved per day, resumable")
     fh.add_argument("--preset", choices=["scalp"], help="scalp = NIFTY, SENSEX, INDIA VIX (1-min)")
     fh.add_argument("--symbol", help="EXCH:SYMBOL as in Angel One's instrument list, e.g. 'NSE:Nifty 50'")
     fh.add_argument("--name", help="short name for files, e.g. NIFTY")
@@ -803,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(args.log_level)
     try:
         return args.func(args)
-    except (ConfigError, ValueError, KeyError) as exc:
+    except (ConfigError, BrokerError, ValueError, KeyError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

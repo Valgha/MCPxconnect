@@ -16,6 +16,7 @@ import pandas as pd
 from ..config import AngelCredentials
 from ..models import Instrument, OrderRequest, OrderResult, OrderStatus, OrderType
 from .base import Broker, BrokerError, LiveTradingDisabled
+from .log_redaction import protect_smartapi_logs
 
 log = logging.getLogger(__name__)
 
@@ -30,7 +31,19 @@ MAX_DAYS_PER_REQUEST = {
     "ONE_HOUR": 400,
     "ONE_DAY": 2000,
 }
-_REQUEST_GAP_SEC = 0.4  # stay under ~3 historical requests/second
+_REQUEST_GAP_SEC = 0.6  # official limit: 2 historical requests/second, 40/minute
+
+
+def _retry_when_rate_limited(call, waits=(2, 5, 10, 20), sleep=_time.sleep):
+    """Angel One answers 'exceeding access rate' as plain text, which SmartApi raises as an exception."""
+    for wait in (*waits, None):
+        try:
+            return call()
+        except Exception as exc:  # noqa: BLE001 - SmartApi's DataException; anything else is re-raised
+            if wait is None or "access rate" not in str(exc):
+                raise
+            log.warning("Angel One rate limit; retrying in %ds", wait)
+            sleep(wait)
 
 
 class AngelOneBroker(Broker):
@@ -60,6 +73,8 @@ class AngelOneBroker(Broker):
                 "Angel One packages missing: run `pip install -r requirements-live.txt`"
             ) from exc
 
+        c = self._creds
+        protect_smartapi_logs(c.api_key, c.client_code, c.mpin, c.totp_secret)
         self._api = SmartConnect(api_key=self._creds.api_key)
         totp = pyotp.TOTP(self._creds.totp_secret).now()
         resp = self._api.generateSession(self._creds.client_code, self._creds.mpin, totp)
@@ -69,6 +84,7 @@ class AngelOneBroker(Broker):
         self._refresh_token = resp["data"].get("refreshToken")
         self.jwt_token = resp["data"].get("jwtToken")
         self.feed_token = self._api.getfeedToken()
+        protect_smartapi_logs(self.jwt_token, self._refresh_token, self.feed_token)
         log.info("Logged in to Angel One (live orders %s)", "ENABLED" if self.live_enabled else "disabled")
 
     def _require(self):
@@ -81,13 +97,16 @@ class AngelOneBroker(Broker):
         return resp.get("data") or {}
 
     def funds(self) -> dict:
-        resp = self._require().rmsLimit()
+        resp = self._require().rmsLimit() or {}
+        if not resp.get("status"):      # login and profile succeed even with a wrong API key; this doesn't
+            raise BrokerError(f"Angel One refused the funds request: {resp.get('message', 'no response')}")
         return resp.get("data") or {}
 
-    def close(self) -> None:
+    def close(self, logout: bool = True) -> None:
         if self._api is not None:
             try:
-                self._api.terminateSession(self._creds.client_code)
+                if logout:
+                    self._api.terminateSession(self._creds.client_code)
             except Exception:  # noqa: BLE001
                 log.warning("terminateSession failed", exc_info=True)
             self._api = None
@@ -177,7 +196,7 @@ class AngelOneBroker(Broker):
                 "fromdate": chunk_start.strftime("%Y-%m-%d %H:%M"),
                 "todate": chunk_end.strftime("%Y-%m-%d %H:%M"),
             }
-            resp = api.getCandleData(params)
+            resp = _retry_when_rate_limited(lambda: api.getCandleData(params))
             if not resp or not resp.get("status"):
                 raise BrokerError(f"getCandleData failed: {(resp or {}).get('message')}")
             rows.extend(resp.get("data") or [])
