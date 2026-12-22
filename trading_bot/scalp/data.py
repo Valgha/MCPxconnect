@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+MAX_GAP_DAYS = 5                     # longer than this between sessions = missing data, not an overnight gap
+VIX_MAX_AGE = pd.Timedelta(days=4)   # an older VIX reading counts as unavailable
 SESSION_START_MIN = 9 * 60 + 15      # 09:15
 SESSION_END_MIN = 15 * 60 + 30       # 15:30 (bars starting at/after this are dropped)
 
@@ -64,6 +67,11 @@ class Bars:
     gap: np.ndarray          # day open / previous day close - 1 (same for whole day)
     vix: np.ndarray          # India VIX aligned (nan if unavailable)
 
+    @cached_property
+    def boundaries(self) -> np.ndarray:
+        """Indices where an open trade must end: first bar of a day, or a bar at/after 15:15."""
+        return np.flatnonzero(self.first_of_day | (self.minute >= 15 * 60 + 15))
+
     def __len__(self) -> int:
         return len(self.c)
 
@@ -92,16 +100,15 @@ def build_bars(df: pd.DataFrame, name: str, minutes: int, vix: pd.Series | None 
     dev = pd.Series(c - twap)
     twap_sd = dev.groupby(grp).expanding().std(ddof=0).reset_index(level=0, drop=True).sort_index().to_numpy()
     day_open = pd.Series(o).groupby(grp).transform("first").to_numpy()
-    last_close = pd.Series(c).groupby(grp).transform("last").to_numpy()
-    prev_day_close = np.full(len(c), np.nan)
-    days = np.unique(day)
-    closes_by_day = {d: last_close[np.argmax(day == d)] for d in days}
-    for d in days[1:]:
-        prev_day_close[day == d] = closes_by_day[d - 1]
+    starts = np.flatnonzero(first)
+    day_close = c[np.r_[starts[1:], len(c)] - 1]
+    age = np.diff(day_dates[starts].values) / np.timedelta64(1, "D")
+    prev_by_day = np.r_[np.nan, np.where(age <= MAX_GAP_DAYS, day_close[:-1], np.nan)]
+    prev_day_close = prev_by_day[day]
     gap = day_open / prev_day_close - 1
     vix_arr = np.full(len(c), np.nan)
     if vix is not None and len(vix):
-        vix_arr = vix.reindex(ts, method="ffill").to_numpy(float)
+        vix_arr = vix.reindex(ts, method="ffill", tolerance=VIX_MAX_AGE).to_numpy(float)
     return Bars(name, minutes, ts, o, h, l, c, day, minute, first, atr, er, twap,
                 np.nan_to_num(twap_sd), gap, vix_arr)
 
@@ -121,5 +128,6 @@ def load_instrument(data_dir: Path, name: str, base_minutes: int) -> tuple[pd.Da
         p = Path(data_dir) / fname
         if p.exists():
             vix = load_bars(p)["close"]
+            vix = vix[(vix > 5) & (vix < 100)]           # the feed has a few corrupt readings (e.g. 0.25)
             break
     return df, vix

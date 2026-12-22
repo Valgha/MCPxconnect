@@ -107,3 +107,88 @@ def test_pbo_noise_vs_planted_edge():
     planted = noise.copy()
     planted[:, 7] += 1.0                                   # one candidate truly better everywhere
     assert pbo_cscv(planted)["pbo"] < 0.1
+
+
+def test_pnl_is_combined_by_date_when_days_are_missing():
+    from types import SimpleNamespace
+
+    from trading_bot.scalp.lab import _align, common_days
+    d = [x.date() for x in pd.bdate_range("2026-10-05", periods=5)]
+    a = SimpleNamespace(days=d[:2] + d[3:], trading_days=set(d[:2] + d[3:]))
+    b = SimpleNamespace(days=d[1:], trading_days=set(d[1:]))
+    days = common_days({"A": a, "B": b})
+    assert days == [d[1], d[3], d[4]]
+    assert list(_align(np.array([10.0, 11, 13, 14]), a, days)) == [11, 13, 14]
+    assert list(_align(np.array([21.0, 22, 23, 24]), b, days)) == [21, 23, 24]
+
+
+def test_missing_weeks_are_not_treated_as_an_overnight_gap():
+    df = _bars(days=12)
+    dates = sorted(set(df.index.date))
+    cut = df[[x not in dates[2:8] for x in df.index.date]]
+    b = build_bars(cut, "NIFTY", 5)
+    gaps = b.gap[b.first_of_day]
+    assert np.isnan(gaps[0]) and np.isfinite(gaps[1]) and np.isnan(gaps[2]) and np.isfinite(gaps[3])
+
+
+def test_option_and_futures_pnl_match_single_trade_formulas():
+    from trading_bot.broker.costs import order_charges
+    from trading_bot.models import Side
+    from trading_bot.research.index_derivatives import bs_price, expiry_for
+    from trading_bot.scalp.sim import futures_pnl, options_pnl
+    df = _bars()
+    vix = pd.Series(np.linspace(11, 19, len(df)), index=df.index)
+    b = build_bars(df, "NIFTY", 5, vix)
+    lg, sh = signals(b, Candidate("ema_cross", "none", "-", 5))
+    t = simulate(b, lg, sh, ExitCfg("sl_tp", 1.0, 1.5), Rules())
+    costs, days = load_settings().costs, set(df.index.date)
+    fut, opt = futures_pnl(b, t, 65, costs), options_pnl(b, t, NIFTY, costs, days)
+    assert len(t) > 10
+    for n in range(len(t)):
+        e, x, side = t.entry_px[n], t.exit_px[n], t.side[n]
+        ets, xts = b.ts[t.entry[n]].to_pydatetime(), b.ts[t.exit[n]].to_pydatetime()
+        sessions = np.busday_count(ets.date(), expiry_for(ets.date(), NIFTY, days))
+        def yrs(ts):
+            return (sessions + 0.61 * (930 - ts.hour * 60 - ts.minute) / 375) / 250
+        k = round(e / 50) * 50
+        a = bs_price(e, k, yrs(ets), b.vix[t.entry[n]] / 100, side > 0) * 1.005
+        z = max(bs_price(x, k, yrs(xts), b.vix[t.exit[n]] / 100, side > 0) * 0.995, 0.05)
+        want = (z - a) * 65 - order_charges(a * 65, Side.BUY, "OPT", costs).total \
+            - order_charges(z * 65, Side.SELL, "OPT", costs).total
+        assert opt[n] == pytest.approx(want, abs=0.03)
+        want = (x - e) * side * 65 - (e + x) * 0.0002 * 65 - order_charges(e * 65, Side.BUY, "FUT", costs).total \
+            - order_charges(x * 65, Side.SELL, "FUT", costs).total
+        assert fut[n] == pytest.approx(want, abs=0.03)
+
+
+def test_random_option_buying_does_not_profit():
+    """Guards against a pricing model that hands out free money to intraday option buyers.
+
+    Prices are a random walk exactly as volatile as the VIX says, so coin-flip trades must be worth
+    about zero before costs and lose after them. The walk needs many small steps per candle: with
+    few big ones, stops fill at the stop price although the market jumped past it."""
+    from trading_bot.scalp.candidates import EXITS
+    from trading_bot.scalp.sim import options_pnl
+    days, steps, sd = 250, 100, 0.14 / np.sqrt(250)
+    idx = pd.DatetimeIndex([d + pd.Timedelta(minutes=555 + 5 * k)
+                            for d in pd.bdate_range("2025-01-06", periods=days) for k in range(75)])
+    costs, dates, net, gross = load_settings().costs, set(idx.date), [], []
+    for seed in range(5):
+        rng = np.random.default_rng(seed)
+        night = rng.normal(0, sd * np.sqrt(0.39), (days, 1))
+        moves = rng.normal(0, sd * np.sqrt(0.61 / 75 / steps), (days, 75 * steps))
+        path = 25000 * np.exp(np.cumsum(np.hstack([night, moves]).ravel())).reshape(days, -1)
+        o = path[:, :-1:steps]
+        inside = path[:, 1:].reshape(days, 75, steps)
+        df = pd.DataFrame({"open": o.ravel(), "high": np.maximum(o, inside.max(-1)).ravel(),
+                           "low": np.minimum(o, inside.min(-1)).ravel(), "close": inside[..., -1].ravel(),
+                           "volume": 0.0}, index=idx)
+        b = build_bars(df, "NIFTY", 5, pd.Series(14.0, index=idx))
+        u = rng.random(len(b))
+        t = simulate(b, u < 0.05, u > 0.95, EXITS["trail1.5"], Rules())
+        net.append(options_pnl(b, t, NIFTY, costs, dates))
+        gross.append(options_pnl(b, t, NIFTY, costs, dates, slip_pct=0, charge_mult=0))
+    net, gross = np.concatenate(net), np.concatenate(gross)
+    assert len(net) > 4000
+    assert net.mean() < 0
+    assert abs(gross.mean()) < 3 * gross.std() / np.sqrt(len(gross))

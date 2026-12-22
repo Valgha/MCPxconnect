@@ -57,10 +57,10 @@ def bs_price(spot: float, strike: float, t_years: float, vol: float, call: bool,
     return strike * math.exp(-r * t) * _ncdf(-d2) - spot * _ncdf(-d1)
 
 
-def expiry_for(d: date, spec: IndexSpec, trading_days: set[date]) -> date:
+def expiry_for(d: date, spec: IndexSpec, trading_days: set[date], last_day: date | None = None) -> date:
     """Next weekly expiry on/after d; a holiday expiry moves to the previous trading day."""
     e = d + timedelta(days=(spec.expiry_weekday - d.weekday()) % 7)
-    if not trading_days or e > max(trading_days):
+    if not trading_days or e > (last_day or max(trading_days)):
         return e                      # beyond our data: can't know about holidays, keep schedule
     probe = e
     while probe not in trading_days and probe > d:

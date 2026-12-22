@@ -168,9 +168,9 @@ class Candidate:
         return f"{self.family}|{self.filter}|{self.exit}|{self.minutes}m"
 
 
-def generate(base_minutes: int) -> list[Candidate]:
+def generate(base_minutes: int, timeframes: tuple[int, ...] | None = None) -> list[Candidate]:
     return [Candidate(f, flt, ex, m) for f, flt, ex, m in
-            product(FAMILIES, FILTERS, EXITS, TIMEFRAMES[base_minutes])]
+            product(FAMILIES, FILTERS, EXITS, timeframes or TIMEFRAMES[base_minutes])]
 
 
 def signals(b: Bars, cand: Candidate) -> tuple[np.ndarray, np.ndarray]:

@@ -10,15 +10,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import date, datetime, time
+from datetime import date
 
 import numpy as np
 import pandas as pd
 
-from ..broker.costs import order_charges
+from ..broker.costs import order_charges, order_charges_array
 from ..config import CostConfig
 from ..models import Side
-from ..research.index_derivatives import IndexSpec, bs_price, expiry_for
+from ..research.index_derivatives import RISK_FREE, IndexSpec, expiry_for
 from .data import Bars
 
 ENTRY_CUTOFF_MIN = 15 * 60
@@ -152,11 +152,8 @@ def simulate(b: Bars, long_sig: np.ndarray, short_sig: np.ndarray, ex: ExitCfg,
 
 def _exit(b: Bars, j: int, side: int, ex: ExitCfg, atr: float,
           sig: np.ndarray | None = None) -> tuple[int, float, str]:
-    d = b.day[j]
-    end = j
-    n = len(b)
-    while end < n and b.day[end] == d and b.minute[end] < SQUARE_OFF_MIN:
-        end += 1
+    cut = np.searchsorted(b.boundaries, j, side="right")       # j itself is before 15:00, so never a boundary
+    end = int(b.boundaries[cut]) if cut < len(b.boundaries) else len(b)
     if sig is not None:
         # an opposite signal on bar r closes the trade at bar r+1's open (if before square-off)
         opp = np.flatnonzero(sig[j:end - 1] == -side)
@@ -219,6 +216,7 @@ def _square_off(b: Bars, j: int, end: int) -> tuple[int, float, str]:
 # ---- money -----------------------------------------------------------------
 OPT_SLIP_PCT = 0.5
 FUT_SLIP_PCT = 0.02
+INTRADAY_VARIANCE_SHARE = 0.61       # measured on NIFTY and SENSEX 1-min data, 2021-2026
 
 
 def futures_pnl(b: Bars, t: TradeSet, lot: int, costs: CostConfig, slip_pct: float = FUT_SLIP_PCT,
@@ -226,29 +224,65 @@ def futures_pnl(b: Bars, t: TradeSet, lot: int, costs: CostConfig, slip_pct: flo
     if len(t) == 0:
         return np.zeros(0)
     gross = t.points * lot - (t.entry_px + t.exit_px) * slip_pct / 100 * lot
-    ch = np.array([order_charges(e * lot, Side.BUY, "FUT", costs).total
-                   + order_charges(x * lot, Side.SELL, "FUT", costs).total
-                   for e, x in zip(t.entry_px, t.exit_px)]) * charge_mult
+    ch = (order_charges_array(t.entry_px * lot, Side.BUY, "FUT", costs)
+          + order_charges_array(t.exit_px * lot, Side.SELL, "FUT", costs)) * charge_mult
     return gross - ch
 
 
 def options_pnl(b: Bars, t: TradeSet, spec: IndexSpec, costs: CostConfig, trading_days: set[date],
                 slip_pct: float = OPT_SLIP_PCT, charge_mult: float = 1.0) -> np.ndarray:
-    """Buy the ATM weekly CE (long) / PE (short); Black-Scholes with India VIX (estimate)."""
-    out = np.zeros(len(t))
-    yr = 365 * 24 * 3600
-    for n_, (ei, xi, side, e, x) in enumerate(zip(t.entry, t.exit, t.side, t.entry_px, t.exit_px)):
-        ets, xts = b.ts[ei].to_pydatetime(), b.ts[xi].to_pydatetime()
-        exp = datetime.combine(expiry_for(ets.date(), spec, trading_days), time(15, 30))
-        k = round(e / spec.strike_step) * spec.strike_step
-        iv_e = b.vix[ei] / 100 if np.isfinite(b.vix[ei]) else 0.15
-        iv_x = b.vix[xi] / 100 if np.isfinite(b.vix[xi]) else iv_e
-        p_in = bs_price(e, k, (exp - ets).total_seconds() / yr, iv_e, side > 0) * (1 + slip_pct / 100)
-        p_out = max(bs_price(x, k, (exp - xts).total_seconds() / yr, iv_x, side > 0) * (1 - slip_pct / 100), 0.05)
-        ch = (order_charges(p_in * spec.lot, Side.BUY, "OPT", costs).total
-              + order_charges(p_out * spec.lot, Side.SELL, "OPT", costs).total) * charge_mult
-        out[n_] = (p_out - p_in) * spec.lot - ch
-    return out
+    """Buy the ATM weekly CE (long) / PE (short); Black-Scholes with India VIX, trading-time decay (estimate)."""
+    if len(t) == 0:
+        return np.zeros(0)
+    ets, xts = b.ts[t.entry], b.ts[t.exit]
+    dates, inv = np.unique(ets.normalize(), return_inverse=True)
+    last_day = max(trading_days) if trading_days else None
+    position = {d: n for n, d in enumerate(sorted(trading_days))}
+    sessions = np.array([_sessions_to_expiry(pd.Timestamp(d).date(), spec, trading_days, last_day, position)
+                         for d in dates])[inv]
+    k = np.round(t.entry_px / spec.strike_step) * spec.strike_step
+    iv_e = np.where(np.isfinite(b.vix[t.entry]), b.vix[t.entry] / 100, 0.15)
+    iv_x = np.where(np.isfinite(b.vix[t.exit]), b.vix[t.exit] / 100, iv_e)
+    call = t.side > 0
+    p_in = bs_price_array(t.entry_px, k, _trading_years(sessions, ets), iv_e, call) \
+        * (1 + slip_pct / 100)
+    p_out = np.maximum(bs_price_array(t.exit_px, k, _trading_years(sessions, xts), iv_x, call)
+                       * (1 - slip_pct / 100), 0.05)
+    ch = (order_charges_array(p_in * spec.lot, Side.BUY, "OPT", costs)
+          + order_charges_array(p_out * spec.lot, Side.SELL, "OPT", costs)) * charge_mult
+    return (p_out - p_in) * spec.lot - ch
+
+
+def _sessions_to_expiry(d: date, spec: IndexSpec, trading_days: set[date], last_day: date | None,
+                        position: dict[date, int]) -> int:
+    e = expiry_for(d, spec, trading_days, last_day)
+    if d in position and e in position:
+        return position[e] - position[d]
+    return int(np.busday_count(d, e))
+
+
+def _trading_years(sessions: np.ndarray, ts: pd.DatetimeIndex) -> np.ndarray:
+    """Time to expiry on a trading-time clock.
+
+    A calendar clock charges a 6-hour intraday hold only 1/4 day of decay although most of the day's
+    movement happens in it, so even coin-flip option buying looks profitable. Here each session
+    carries INTRADAY_VARIANCE_SHARE of a day's variance and the night before it the rest."""
+    left = (15 * 60 + 30 - (ts.hour * 60 + ts.minute).to_numpy()) / 375
+    return (sessions + INTRADAY_VARIANCE_SHARE * left) / 250
+
+
+def _ncdf(x: np.ndarray) -> np.ndarray:
+    return 0.5 * (1 + np.fromiter(map(math.erf, x / math.sqrt(2)), float, len(x)))
+
+
+def bs_price_array(spot, strike, t_years, vol, call, r: float = RISK_FREE) -> np.ndarray:
+    """index_derivatives.bs_price for arrays."""
+    t = np.maximum(t_years, 5 / (365 * 24 * 60))
+    vol = np.maximum(vol, 0.01)
+    d1 = (np.log(spot / strike) + (r + vol * vol / 2) * t) / (vol * np.sqrt(t))
+    disc = strike * np.exp(-r * t)
+    call_px = spot * _ncdf(d1) - disc * _ncdf(d1 - vol * np.sqrt(t))
+    return np.where(call, call_px, call_px - spot + disc)      # put-call parity
 
 
 def daily_series(b: Bars, t: TradeSet, pnl: np.ndarray, n_days: int) -> np.ndarray:

@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass, replace
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -34,13 +35,15 @@ class Inst:
     cost_pts: float
 
 
-def load(data_dir: Path, names: list[str], base: int, costs) -> dict[str, Inst]:
+def load(data_dir: Path, names: list[str], base: int, costs,
+         timeframes: tuple[int, ...] | None = None) -> dict[str, Inst]:
     from .candidates import TIMEFRAMES
 
     out = {}
     for name in names:
         df, vix = load_instrument(data_dir, name, base)
-        bars = {m: build_bars(resample(df, m) if m != base else df, name, m, vix) for m in TIMEFRAMES[base]}
+        bars = {m: build_bars(resample(df, m) if m != base else df, name, m, vix) 
+                for m in sorted({base, *(timeframes or TIMEFRAMES[base])})}
         days = sorted(set(df.index.date))
         spec = SPECS[name]
         cost = round_trip_cost_points(float(df["close"].median()), spec.lot, costs, FUT_SLIP_PCT)
@@ -102,10 +105,49 @@ def loss_study(insts: dict[str, Inst], base: int, costs) -> pd.DataFrame:
 
 
 # ---- step 4: candidates + validation ------------------------------------------
-def candidates_matrix(insts: dict[str, Inst], base: int, costs):
-    cands = generate(base)
+def common_days(insts: dict[str, Inst]) -> list:
+    """Dates every index has data for; P&L is only combined on these."""
+    return sorted(set.intersection(*(i.trading_days for i in insts.values())))
+
+
+_WORK: tuple = ()
+
+
+def _init_worker(*args) -> None:
+    global _WORK
+    data_dir, names, base, costs, timeframes = args
+    _WORK = (load(data_dir, names, base, costs, timeframes), base, costs)
+
+
+def _run_chunk(cands: list[Candidate]):
+    insts, _, costs = _WORK
+    return _matrix(insts, cands, costs)
+
+
+def candidates_matrix(insts: dict[str, Inst], base: int, costs, timeframes=None, workers: int = 1,
+                      data_dir: Path | None = None):
+    cands = generate(base, timeframes)
+    if workers <= 1:
+        table, M_fut, M_opt = _matrix(insts, cands, costs)
+        return cands, table, M_fut, M_opt
+    # one task per signal/filter/timeframe so its signals are computed once
+    groups: dict[tuple, list[Candidate]] = {}
+    for c in cands:
+        groups.setdefault((c.family, c.filter, c.minutes), []).append(c)
+    chunks = sorted(groups.values(), key=lambda g: g[0].minutes)       # slowest first
+    with ProcessPoolExecutor(workers, initializer=_init_worker,
+                             initargs=(data_dir, list(insts), base, costs, timeframes)) as pool:
+        parts = list(pool.map(_run_chunk, chunks))
+    table = pd.concat([p[0] for p in parts])
+    order = table.index.get_indexer([c.id for c in cands])
+    return (cands, table.iloc[order], np.concatenate([p[1] for p in parts], axis=1)[:, order],
+            np.concatenate([p[2] for p in parts], axis=1)[:, order])
+
+
+def _matrix(insts: dict[str, Inst], cands: list[Candidate], costs):
     names = list(insts)
-    n_days = len(next(iter(insts.values())).days)
+    days = common_days(insts)
+    n_days = len(days)
     M_fut = np.zeros((n_days, len(cands)))
     M_opt = np.zeros((n_days, len(cands)))
     rows = []
@@ -120,17 +162,20 @@ def candidates_matrix(insts: dict[str, Inst], base: int, costs):
                 sig_cache[key] = signals(b, c)
             lg, sh = sig_cache[key]
             t, fut, opt, dfut, dopt = _run(inst, b, lg, sh, EXITS[c.exit], Rules(), costs)
-            M_fut[:, j] += _align(dfut, inst, n_days)
-            M_opt[:, j] += _align(dopt, inst, n_days)
+            M_fut[:, j] += _align(dfut, inst, days)
+            M_opt[:, j] += _align(dopt, inst, days)
             row[f"{name}_trades"] = len(t)
             row[f"{name}_fut"] = round(float(fut.sum()), 0)
             row[f"{name}_opt"] = round(float(opt.sum()), 0)
         rows.append(row)
-    return cands, pd.DataFrame(rows).set_index("id"), M_fut, M_opt
+    return pd.DataFrame(rows).set_index("id"), M_fut, M_opt
 
 
-def _align(daily: np.ndarray, inst: Inst, n_days: int) -> np.ndarray:
-    return daily if len(daily) == n_days else np.resize(daily, n_days)
+def _align(daily: np.ndarray, inst: Inst, days: list) -> np.ndarray:
+    """Pick the P&L of `days` by date (indices can have different missing days)."""
+    if len(days) == len(inst.days):
+        return daily
+    return daily[np.searchsorted(np.array(inst.days), np.array(days))]
 
 
 def validate(table: pd.DataFrame, M: np.ndarray, prefix: str, is_frac: float = 0.6) -> dict:
@@ -151,7 +196,8 @@ def validate(table: pd.DataFrame, M: np.ndarray, prefix: str, is_frac: float = 0
 def stress_top(insts, base, costs, table: pd.DataFrame, prefix: str, top_n: int = 20) -> pd.DataFrame:
     """Re-run the top IS candidates with charges x2 and slippage x2."""
     out = []
-    n_days = len(next(iter(insts.values())).days)
+    days = common_days(insts)
+    n_days = len(days)
     _, oos_idx = split_days(n_days)
     for cid in table[f"{prefix}_is_net"].nlargest(top_n).index:
         fam, flt, ex, m = cid.split("|")
@@ -163,24 +209,25 @@ def stress_top(insts, base, costs, table: pd.DataFrame, prefix: str, top_n: int 
             for label, kw in (("charges x2", {"charge_mult": 2.0}), ("slippage x2", {"slip_mult": 2.0})):
                 _, _, _, dfut, dopt = _run(inst, b, lg, sh, EXITS[c.exit], Rules(), costs,
                                            with_options=(prefix == "opt"), **kw)
-                tot[label] += dfut if prefix == "fut" else dopt
+                tot[label] += _align(dfut if prefix == "fut" else dopt, inst, days)
         out.append({"id": cid, **{f"oos_{k}": round(float(v[oos_idx].sum()), 0) for k, v in tot.items()}})
     return pd.DataFrame(out).set_index("id")
 
 
 def run_lab(data_dir: Path, out_dir: Path | None = None, base: int = 5,
-            names: tuple[str, ...] = ("NIFTY", "SENSEX")) -> Path:
+            names: tuple[str, ...] = ("NIFTY", "SENSEX"),
+            timeframes: tuple[int, ...] | None = None, workers: int = 1, save_db: bool = True) -> Path:
     settings = load_settings()
     costs = settings.costs
-    insts = load(Path(data_dir), list(names), base, costs)
-    first = next(iter(insts.values()))
+    insts = load(Path(data_dir), list(names), base, costs, timeframes)
+    shared = common_days(insts)
     out = Path(out_dir or Path(data_dir).parent / "research" / f"scalp_{datetime.now():%Y%m%d_%H%M%S}")
     out.mkdir(parents=True, exist_ok=True)
 
     loss = loss_study(insts, base, costs)
     loss.to_csv(out / "loss_reduction.csv", index=False)
 
-    cands, table, M_fut, M_opt = candidates_matrix(insts, base, costs)
+    cands, table, M_fut, M_opt = candidates_matrix(insts, base, costs, timeframes, workers, Path(data_dir))
     vf = validate(table, M_fut, "fut")
     vo = validate(table, M_opt, "opt")
     sf = stress_top(insts, base, costs, table, "fut")
@@ -194,15 +241,19 @@ def run_lab(data_dir: Path, out_dir: Path | None = None, base: int = 5,
                 and r["oos_charges x2"] > 0 and r["oos_slippage x2"] > 0)
     table.to_csv(out / "candidates.csv")
     sf.to_csv(out / "stress_top20_fut.csv"); so.to_csv(out / "stress_top20_opt.csv")
-    days = [str(d) for d in first.days]
+    days = [str(d) for d in shared]
     pd.DataFrame(M_fut, index=days, columns=table.index).to_csv(out / "daily_fut.csv")
     pd.DataFrame(M_opt, index=days, columns=table.index).to_csv(out / "daily_opt.csv")
-    meta = {"data_dir": str(data_dir), "base_minutes": base, "instruments": list(names),
+    meta = {"data_dir": str(data_dir), "base_minutes": base, "timeframes": sorted({c.minutes for c in cands}),
+            "days_per_index": {n: len(i.days) for n, i in insts.items()},
+            "vix_coverage": {n: round(float(np.isfinite(i.bars[base].vix).mean()), 3) for n, i in insts.items()}, "instruments": list(names),
             "days": len(days), "first_day": days[0], "last_day": days[-1], "candidates": len(cands),
             "cost_points_round_trip": {n: round(i.cost_pts, 2) for n, i in insts.items()},
             "validation_fut": vf, "validation_opt": vo}
     (out / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
     (out / "report.md").write_text(render(meta, loss, table, sf, so), encoding="utf-8")
+    if not save_db:
+        return out
     db = Path(data_dir).parent / "bot.db"
     with sqlite3.connect(db) as conn:
         table.reset_index().assign(run=out.name).to_sql("scalp_candidates", conn, if_exists="append", index=False)
@@ -224,14 +275,14 @@ def render(meta, loss: pd.DataFrame, table: pd.DataFrame, sf, so) -> str:
         f"Data: {meta['instruments']} {meta['base_minutes']}-min bars, {meta['days']} trading days "
         f"({meta['first_day']} → {meta['last_day']}). Candidates: {meta['candidates']}. "
         f"P&L per 1 lot of each index, after charges and slippage. Options are Black-Scholes "
-        f"estimates (India VIX), not market prices.",
+        f"estimates (India VIX, trading-time decay), not market prices.",
         f"Round-trip cost in index points (futures): {meta['cost_points_round_trip']}",
         "",
         "## Step 3 — loss reduction on the current model (EMA 9/21, SL 0.5%, TP 1%)",
         "",
         loss.to_string(index=False),
         "",
-        "## Step 4 — 1000 candidates",
+        f"## Step 4 — {len(table)} candidates",
         "",
         f"* Futures: profitable over all days: {(table['fut_net'] > 0).sum()} / {len(table)}; "
         f"profitable in BOTH in-sample and out-of-sample: {((table['fut_is_net'] > 0) & (table['fut_oos_net'] > 0)).sum()}; "
