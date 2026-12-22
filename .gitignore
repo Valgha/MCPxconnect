@@ -24,6 +24,8 @@ data/research/
 data/intraday/
 data/history/
 output/
+# share picks and holdings stay on this computer
+reports/shares/
 
 # Editors / OS / local tool config
 .claude/

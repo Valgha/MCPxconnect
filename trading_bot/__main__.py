@@ -445,6 +445,53 @@ def _cmd_fetch_history(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_shares_paper(args: argparse.Namespace) -> int:
+    """Monthly share portfolios on paper. Reads prices only; places no orders."""
+    import yaml
+
+    from .broker.angelone import AngelOneBroker
+    from .data.history import last_complete_day
+    from .data.instruments import load_scrip_master
+    from .execution.shares_paper import SharesPaper
+    from .research.shares_live import LiveBars, share_instruments
+
+    settings = load_settings(args.config)
+    root = Path(args.data)
+    if not (root / "share-panel" / "monthly.parquet").exists():
+        raise ConfigError(f"No share history in {root}. See scripts/share_research/README.md")
+    events = yaml.safe_load((ROOT / "config" / "events.yaml").read_text(encoding="utf-8")) or {}
+    holidays = {datetime.fromisoformat(str(e["date"])).date() for e in events.get("events") or []
+                if e.get("kind") == "holiday"}
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")       # the rupee sign on a Windows console
+    trial = args.action == "trial"
+    sp = SharesPaper(root, settings.costs, home=root / ("share-paper-trial" if trial else "share-paper"),
+                     capital=args.capital, holidays=holidays)
+    report = Path(args.report_dir) / ("trial.md" if trial else "report.md")
+    if args.action in ("run", "trial"):
+        live = LiveBars(root / "share-live")
+        broker = AngelOneBroker(load_credentials(), live_enabled=False)          # prices only
+        broker.connect()
+        through = last_complete_day()
+        try:
+            instruments = share_instruments(load_scrip_master())
+            done = sp.run_once(live, lambda keys: live.update(broker.candles_raw, instruments, keys, through, progress=print),
+                               datetime.now(), through, force_signal=trial)
+        except RuntimeError as exc:
+            raise BrokerError(str(exc)) from exc
+        finally:
+            broker.close(logout=False)      # a logout could end the index paper-trading session
+        print("Done: " + ("; ".join(done["did"]) or "prices updated, nothing else was due"))
+        if done["problems"]:
+            print(f"No fresh prices for: {done['problems']}")
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(sp.report(), encoding="utf-8")
+        print(f"Report: {report}")
+    else:
+        print(sp.report())
+    return 0
+
+
 def _cmd_fetch_candles(args: argparse.Namespace) -> int:
     from .broker.angelone import AngelOneBroker
     from .data.historical import save_csv
@@ -618,6 +665,14 @@ def build_parser() -> argparse.ArgumentParser:
     fh.add_argument("--start", default="2021-01-01", help="YYYY-MM-DD")
     fh.add_argument("--end", help="YYYY-MM-DD (default: today)")
     fh.set_defaults(func=_cmd_fetch_history)
+
+    sh = sub.add_parser("shares-paper", help="monthly share portfolios on paper: learning model vs simple rule")
+    sh.add_argument("action", choices=["run", "status", "trial"],
+                    help="run = do whatever is due this evening; trial = make picks now in a separate throwaway book")
+    sh.add_argument("--data", default=str(Path.home() / "mcpx-data"), help="folder with the share history")
+    sh.add_argument("--capital", type=float, default=300_000.0, help="starting paper money per portfolio (first run only)")
+    sh.add_argument("--report-dir", default=str(ROOT / "reports" / "shares"))
+    sh.set_defaults(func=_cmd_shares_paper)
 
     sub.add_parser("check-login", help="log in to Angel One and show profile/funds (read-only)") \
         .set_defaults(func=_cmd_check_login)

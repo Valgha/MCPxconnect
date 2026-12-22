@@ -71,3 +71,125 @@ def test_parse_ws_message():
                           "last_traded_quantity": 10, "volume_trade_for_the_day": 5000})
     assert tick.token == "3045" and tick.ltp == 810.5 and tick.qty == 10
     assert parse_message({"bad": 1}) is None
+
+
+class _FrozenFeed:
+    """Says it is connected but sends no prices (what a dropped line looked like on 22 Dec 2026)."""
+
+    def __init__(self):
+        import threading
+        self.connected = threading.Event()
+        self.stopped = False
+
+    def start(self, on_tick):
+        self.connected.set()
+
+    def stop(self):
+        self.stopped = True
+
+
+def _live_runner(settings, market_open):
+    from dataclasses import replace
+
+    from trading_bot.broker.mock import MockBroker
+    from trading_bot.execution.live_runner import LiveRunner
+    from trading_bot.models import Instrument
+    from trading_bot.risk.kill_switch import KillSwitch
+
+    settings = replace(settings, session=replace(settings.session, market_open=market_open))
+    return LiveRunner(settings, "ema_crossover", {"fast": 3, "slow": 8}, [Instrument("AAA-EQ", "7")],
+                      MockBroker(settings.costs), KillSwitch(None))
+
+
+def test_session_ends_when_a_connected_feed_goes_silent(no_cost_settings):
+    from datetime import time
+    feed = _FrozenFeed()
+    runner = _live_runner(no_cost_settings, time(0, 0))
+    runner.run_live(feed, time(23, 59, 59), poll_seconds=0.01, max_silent_seconds=0.1)
+    assert runner.ended_early and feed.stopped
+
+
+def test_silence_before_the_market_opens_is_fine(no_cost_settings):
+    from datetime import time
+    runner = _live_runner(no_cost_settings, time(23, 59, 59))
+    stop = (datetime.now() + timedelta(seconds=0.5)).time()
+    runner.run_live(_FrozenFeed(), stop, poll_seconds=0.01, max_silent_seconds=0.1)
+    assert not runner.ended_early
+
+
+def test_feed_reports_disconnected_when_the_library_gives_up(monkeypatch):
+    import sys
+    import types
+
+    from trading_bot.feed.angel_ws import AngelTickFeed
+
+    class FakeSocket:
+        def __init__(self, *a):
+            pass
+
+        def subscribe(self, *a):
+            pass
+
+        def connect(self):
+            self.on_open(None)
+            self.on_error("Max retry attempt reached", "Connection closed")      # and on_close is never called
+
+        def close_connection(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "SmartApi", types.ModuleType("SmartApi"))
+    monkeypatch.setitem(sys.modules, "SmartApi.smartWebSocketV2", types.SimpleNamespace(SmartWebSocketV2=FakeSocket))
+    broker = types.SimpleNamespace(jwt_token="x", feed_token="x", api_key="x", client_code="x")
+    feed = AngelTickFeed(broker, [])
+    feed.start(lambda t: None)
+    feed._thread.join(2)
+    assert not feed.connected.is_set() and feed.last_error == "Connection closed"
+
+
+def test_feed_does_not_reconnect_after_stop(monkeypatch):
+    import sys
+    import threading
+    import types
+
+    from trading_bot.feed.angel_ws import AngelTickFeed
+
+    connects = []
+
+    class FakeSocket:
+        """Like the real library: a closed socket ends in _on_error, which connects again."""
+
+        def __init__(self, *a):
+            self.closed = threading.Event()
+
+        def subscribe(self, *a):
+            pass
+
+        def connect(self):
+            connects.append(1)
+            self.closed.clear()
+            self.on_open(None)
+            self.closed.wait(5)
+            self._on_error(None, "close handler crashed")
+
+        def _on_error(self, wsapp, error):
+            if len(connects) < 3:
+                self.connect()
+
+        def close_connection(self):
+            self.closed.set()
+
+    monkeypatch.setitem(sys.modules, "SmartApi", types.ModuleType("SmartApi"))
+    monkeypatch.setitem(sys.modules, "SmartApi.smartWebSocketV2", types.SimpleNamespace(SmartWebSocketV2=FakeSocket))
+    broker = types.SimpleNamespace(jwt_token="x", feed_token="x", api_key="x", client_code="x")
+    feed = AngelTickFeed(broker, [])
+    feed.start(lambda t: None)
+    assert feed.connected.wait(2)
+    feed._ws.close_connection()                 # a drop we did not ask for: reconnect
+    for _ in range(100):
+        if len(connects) == 2:
+            break
+        threading.Event().wait(0.02)
+    assert len(connects) == 2
+    feed.stop()                                 # our own shutdown: stay down
+    feed._thread.join(2)
+    assert not feed._thread.is_alive() and len(connects) == 2 and not feed.connected.is_set()

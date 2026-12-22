@@ -44,6 +44,7 @@ class AngelTickFeed:
         self._thread: threading.Thread | None = None
         self.connected = threading.Event()
         self.last_error: str | None = None
+        self._stopping = threading.Event()
 
     def _token_list(self) -> list[dict]:
         groups: dict[int, list[str]] = {}
@@ -61,8 +62,22 @@ class AngelTickFeed:
         if not (self.broker.jwt_token and self.broker.feed_token):
             raise BrokerError("Broker not connected; call broker.connect() first")
 
-        ws = SmartWebSocketV2(self.broker.jwt_token, self.broker.api_key,
-                              self.broker.client_code, self.broker.feed_token)
+        stopping = self._stopping = threading.Event()
+
+        class Socket(SmartWebSocketV2):
+            """The library treats our own shutdown as an error and reconnects, which would leave
+            one more live connection behind after every session. Once stopped, stay stopped."""
+
+            def _on_error(self, wsapp, error):
+                if not stopping.is_set():
+                    super()._on_error(wsapp, error)
+
+            def connect(self):
+                if not stopping.is_set():
+                    super().connect()
+
+        ws = Socket(self.broker.jwt_token, self.broker.api_key,
+                    self.broker.client_code, self.broker.feed_token)
         token_list = self._token_list()
 
         def _on_open(wsapp):
@@ -78,6 +93,8 @@ class AngelTickFeed:
         def _on_error(wsapp, error):
             self.last_error = str(error)
             log.error("Tick feed error: %s", error)
+            if str(error) == "Connection closed":          # the library has given up reconnecting
+                self.connected.clear()
 
         def _on_close(wsapp):
             self.connected.clear()
@@ -85,10 +102,19 @@ class AngelTickFeed:
 
         ws.on_open, ws.on_data, ws.on_error, ws.on_close = _on_open, _on_data, _on_error, _on_close
         self._ws = ws
-        self._thread = threading.Thread(target=ws.connect, name="angel-ws", daemon=True)
+
+        def _run():
+            # The library's own close handler crashes (wrong signature), so on_close may never fire.
+            try:
+                ws.connect()
+            finally:
+                self.connected.clear()
+
+        self._thread = threading.Thread(target=_run, name="angel-ws", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
+        self._stopping.set()
         if self._ws is not None:
             try:
                 self._ws.close_connection()

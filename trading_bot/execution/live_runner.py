@@ -386,18 +386,21 @@ class LiveRunner:
         return self.finish()
 
     def run_live(self, feed, stop_at: time, poll_seconds: float = 0.5,
-                 max_disconnected_seconds: float = 120.0) -> dict:
+                 max_disconnected_seconds: float = 120.0, max_silent_seconds: float = 120.0) -> dict:
         """Stops at `stop_at`, on Ctrl+C, or after the feed has been down for
-        `max_disconnected_seconds` (then `ended_early` is True so a scheduler can restart)."""
+        `max_disconnected_seconds` or has sent no price for `max_silent_seconds` during market hours,
+        whatever it says about its connection (then `ended_early` is True so a scheduler can restart)."""
         q: queue.Queue[Tick] = queue.Queue()
         feed.start(q.put)
         log.info("Paper trading started; stops at %s (Ctrl+C to stop earlier)", stop_at)
         self.ended_early = False
         down_since = datetime.now()
+        last_tick = datetime.now()
         try:
             while True:
                 try:
                     tick = q.get(timeout=poll_seconds)
+                    last_tick = datetime.now()
                     self.on_feed_tick(tick)
                     while True:  # drain backlog
                         self.on_feed_tick(q.get_nowait())
@@ -415,6 +418,13 @@ class LiveRunner:
                         down_since = now
                     elif (now - down_since).total_seconds() > max_disconnected_seconds:
                         log.error("Feed down for over %.0fs; ending session", max_disconnected_seconds)
+                        self.ended_early = True
+                        break
+                    quiet_from = max(last_tick, datetime.combine(now.date(), self.settings.session.market_open))
+                    if (now - quiet_from).total_seconds() > max_silent_seconds:
+                        log.error("No prices for over %.0fs although the feed looks %s; ending session",
+                                  max_silent_seconds, self.feed_state)
+                        self.feed_state = "disconnected"
                         self.ended_early = True
                         break
                 self.publish_status()
