@@ -73,6 +73,12 @@ class RiskManager:
         return RiskDecision(True)
 
     # ---- bookkeeping ---------------------------------------------------
+    def restore_day(self, now: datetime, net_pnls: list[float]) -> None:
+        """After a restart: count what was already traded today against today's limits."""
+        self.roll_day(now)
+        self.trades_today += len(net_pnls)
+        self.realized_pnl_today += sum(net_pnls)
+
     def record_entry(self, now: datetime) -> None:
         self.roll_day(now)
         self.trades_today += 1

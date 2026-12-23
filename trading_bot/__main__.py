@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import math
 import sys
 from datetime import datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
 
 import pandas as pd
@@ -186,6 +189,7 @@ def _run_forward(settings, args, mode: str, instruments, live_status: bool, driv
     group = args.label or f"forward-{datetime.now():%Y-%m-%d}"
     symbols = [i.symbol for i in instruments]
     journals: dict[str, SqliteJournal] = {}
+    earlier: dict[str, list[tuple[float, int]]] = {}
 
     def journal_factory(spec):
         if getattr(args, "no_db", False):
@@ -194,6 +198,8 @@ def _run_forward(settings, args, mode: str, instruments, live_status: bool, driv
         first = next(iter(journals.values()), None)
         j = SqliteJournal(settings.db_path, f"{new_run_id(mode)}-{spec.id}",
                           autocommit_every=1 if live_status else 500, share_with=first)
+        if mode == "paper":
+            earlier[spec.id] = j.trades_today(group, spec.id, datetime.now())
         j.start_run(mode, spec.id, {"strategy": spec.name, **spec.params}, symbols, label=group)
         journals[spec.id] = j
         return j, j.run_id
@@ -203,6 +209,8 @@ def _run_forward(settings, args, mode: str, instruments, live_status: bool, driv
                         status_writer=StatusWriter(settings.status_file) if live_status else None,
                         mode=mode, strategies=specs, journal_factory=journal_factory,
                         **(runner_kwargs or {}))
+    for sid, trades in earlier.items():
+        runner.restore_day(sid, trades, datetime.now())
     print(f"Forward test '{group}': {len(specs)} strategies on {', '.join(symbols)}")
     for s in specs:
         print(f"  - {s.id}: {runner.books[s.id].label}")
@@ -224,11 +232,46 @@ def _run_forward(settings, args, mode: str, instruments, live_status: bool, driv
     return 0
 
 
+def _prepare_learning(angel, settings: Settings, set_path: str) -> None:
+    """Before a session: fetch the missing index minutes and let the learning models learn from them.
+    A failure only means those models sit the day out; it must not stop the session."""
+    from .data.history import last_complete_day
+    from .execution.strategy_set import load_strategy_set
+    from .research import learning_day as ld
+    from .scalp.sim import FUT_SLIP_PCT, round_trip_cost_points
+    from .strategies.learning_day import HOME
+
+    modes = sorted({s.params["mode"] for s in load_strategy_set(set_path) if s.name == "learning_day"})
+    if not modes:
+        return
+    try:
+        intraday = ROOT / "data" / "intraday"
+        ld.update_data(angel.candles_raw, ROOT / "data" / "history", intraday, last_complete_day())
+        price, lot = 25500.0, 65
+        ld.learn(intraday, HOME, modes, round_trip_cost_points(price, lot, settings.costs, FUT_SLIP_PCT) / price)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Learning step failed ({exc}); the learning models will not trade unless they were already up to date")
+
+
+def _no_trading_today(angel, instrument, now: datetime | None = None) -> bool:
+    """After a session without prices: does the broker's price history, which doesn't use the live feed,
+    also have nothing for today? If that can't be checked, assume the feed is at fault."""
+    now = now or datetime.now()
+    if now.time() < dtime(9, 20):
+        return False
+    try:
+        return angel.get_candles(instrument, "ONE_MINUTE", datetime.combine(now.date(), dtime(9, 15)), now).empty
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).warning("Can't check whether the market is open: %s", exc)
+        return False
+
+
 def _cmd_paper(args: argparse.Namespace) -> int:
     from .broker.angelone import AngelOneBroker
     from .broker.mock import MockBroker
     from .data.instruments import find_instrument
     from .execution.live_runner import SECONDS_TO_INTERVAL, LiveRunner
+    from .execution.schedule import MarketClosed
     from .feed.angel_ws import AngelTickFeed
     from .feed.recorder import TickRecorder
     from .storage import SqliteJournal, new_run_id
@@ -250,24 +293,39 @@ def _cmd_paper(args: argparse.Namespace) -> int:
                else (datetime.combine(datetime.today(), sq) + timedelta(minutes=5)).time())
 
     if args.strategy_set:
+        _prepare_learning(angel, settings, args.strategy_set)
+
         def preload(runner):
             now = datetime.now()
+            # enough calendar days for the longest indicator window, with room for a holiday week
+            bars = max(math.ceil(s.window * s.builder.seconds / 22500) for s in runner.slots.values())
+            days = max(settings.feed.warmup_days + 4, math.ceil(bars * 7 / 5) + 4)
             for inst in instruments:       # 1-minute history; each strategy resamples it
-                hist = angel.get_candles(inst, "ONE_MINUTE",
-                                         now - timedelta(days=settings.feed.warmup_days + 4), now)
+                hist = angel.get_candles(inst, "ONE_MINUTE", now - timedelta(days=days), now)
                 if not hist.empty:
                     runner.preload_history(inst.symbol, hist, now=now)
 
+        closed = stopped = False
+
         def drive(runner):
+            nonlocal closed, stopped
             try:
-                return runner.run_live(AngelTickFeed(angel, instruments), stop_at)
+                metrics = runner.run_live(AngelTickFeed(angel, instruments), stop_at)
+                stopped = runner.stopped_by_user
+                closed = runner.ended_early and _no_trading_today(angel, instruments[0])
+                return metrics
             finally:
                 angel.close()
 
         recorder = TickRecorder(settings.tick_dir) if settings.feed.record_ticks else None
-        return _run_forward(settings, args, "paper", instruments, True, drive,
+        code = _run_forward(settings, args, "paper", instruments, True, drive,
                             runner_kwargs={"recorder": recorder, "overrides": _override_view(settings)},
                             prepare=preload)
+        if closed:
+            raise MarketClosed("No trading at the exchange today")
+        if stopped and getattr(args, "multi_day", False):
+            raise KeyboardInterrupt                 # results are saved; end the whole forward test too
+        return code
 
     journal = SqliteJournal(settings.db_path, new_run_id("paper"))
     journal.start_run("paper", name, params, [i.symbol for i in instruments], label=args.label)
@@ -301,7 +359,7 @@ def _cmd_paper(args: argparse.Namespace) -> int:
 
 def _cmd_forward_run(args: argparse.Namespace) -> int:
     """Paper-trade the strategy set every trading day for N days."""
-    from .execution.schedule import run_days
+    from .execution.schedule import keep_awake, load_holidays, run_days
 
     settings = load_settings(args.config)
     start = datetime.strptime(args.start, "%H:%M").time()
@@ -309,12 +367,13 @@ def _cmd_forward_run(args: argparse.Namespace) -> int:
     label = args.label or f"forward-{datetime.now():%Y-%m-%d}"
     load_credentials()                                  # fail now, not at 09:10, if .env is missing
     print(f"Forward test '{label}': {args.days} trading day(s), {args.start}-{args.end}, "
-          f"symbols {' '.join(args.symbols)}. Keep this window open and the PC awake. Ctrl+C stops.")
+          f"symbols {' '.join(args.symbols)}. Keep this window open and the lid up; the PC is kept from "
+          "falling asleep by itself. Ctrl+C stops.")
 
     def session(session_end: datetime) -> None:
         ns = argparse.Namespace(config=args.config, symbols=args.symbols, strategy=None,
                                 strategy_set=args.strategy_set, stop_at=f"{session_end:%H:%M}",
-                                label=label)
+                                label=label, multi_day=True)
         _cmd_paper(ns)
 
     def after_day(session_end: datetime) -> None:
@@ -324,7 +383,9 @@ def _cmd_forward_run(args: argparse.Namespace) -> int:
         _daily_report(settings, label, session_end.date(), args.report_dir, not args.no_git)
 
     try:
-        days = run_days(session, args.days, start, end, after_day=after_day)
+        with keep_awake():
+            days = run_days(session, args.days, start, end, after_day=after_day,
+                            holidays=load_holidays(ROOT / "config" / "events.yaml"))
     except KeyboardInterrupt:
         print("\nForward test stopped by user.")
         return 0
@@ -447,11 +508,10 @@ def _cmd_fetch_history(args: argparse.Namespace) -> int:
 
 def _cmd_shares_paper(args: argparse.Namespace) -> int:
     """Monthly share portfolios on paper. Reads prices only; places no orders."""
-    import yaml
-
     from .broker.angelone import AngelOneBroker
     from .data.history import last_complete_day
     from .data.instruments import load_scrip_master
+    from .execution.schedule import load_holidays
     from .execution.shares_paper import SharesPaper
     from .research.shares_live import LiveBars, share_instruments
 
@@ -459,9 +519,7 @@ def _cmd_shares_paper(args: argparse.Namespace) -> int:
     root = Path(args.data)
     if not (root / "share-panel" / "monthly.parquet").exists():
         raise ConfigError(f"No share history in {root}. See scripts/share_research/README.md")
-    events = yaml.safe_load((ROOT / "config" / "events.yaml").read_text(encoding="utf-8")) or {}
-    holidays = {datetime.fromisoformat(str(e["date"])).date() for e in events.get("events") or []
-                if e.get("kind") == "holiday"}
+    holidays = load_holidays(ROOT / "config" / "events.yaml")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")       # the rupee sign on a Windows console
     trial = args.action == "trial"

@@ -57,11 +57,11 @@ def test_split_and_split_off_do_not_look_like_losses():
 
 def test_month_end_detection():
     s = DAYS[DAYS <= "2026-12-31"]
-    assert SP.month_is_over(s, date(2026, 12, 31), set()) == s[-1]
-    assert SP.month_is_over(s[s <= "2026-12-30"], date(2026, 12, 30), set()) is None
-    assert SP.month_is_over(s[s <= "2026-12-30"], date(2026, 12, 30), {date(2026, 12, 31)}) == s[-2]
+    assert SP.month_is_over(s, set()) == s[-1]
+    assert SP.month_is_over(s[s <= "2026-12-30"], set()) is None      # also when run during 31 Dec
+    assert SP.month_is_over(s[s <= "2026-12-30"], {date(2026, 12, 31)}) == s[-2]
     mid = DAYS[DAYS <= "2027-01-12"]
-    assert SP.month_is_over(mid, date(2027, 1, 12), set()) == pd.Timestamp("2026-12-31")
+    assert SP.month_is_over(mid, set()) == pd.Timestamp("2026-12-31")
 
 
 def test_live_bars_resume_and_report_problems(tmp_path):

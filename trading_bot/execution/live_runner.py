@@ -182,8 +182,23 @@ class LiveRunner:
                 slot.index.append(ts.to_pydatetime())
             log.info("%s %s: preloaded %d x %ss candles", slot.book.spec.id, symbol, len(tail), sec)
 
+    def restore_day(self, strategy_id: str, trades: list[tuple[float, int]], now: datetime) -> None:
+        """A restart must not hand a strategy a fresh set of daily limits."""
+        if not trades:
+            return
+        book = self.books[strategy_id]
+        book.risk.restore_day(now, [net for net, _ in trades])
+        for slot in self._book_slots(book):
+            slot.engine.restore_day(now, trades)
+        log.info("%s: %d trade(s) from earlier today count towards its limits (net %.2f)", strategy_id,
+                 len(trades), sum(net for net, _ in trades))
+
     # ---- tick processing -----------------------------------------------
     def on_feed_tick(self, tick: Tick) -> None:
+        # On connecting, the feed sends the last known price (yesterday's before the open) and pre-open
+        # prices. Neither belongs in a candle.
+        if tick.ts.time() < self.settings.session.market_open or tick.ts.date() != datetime.now().date():
+            return
         symbol = self.token_map.get(tick.token)
         if symbol is not None:
             self.process_tick(symbol, tick)
@@ -393,7 +408,7 @@ class LiveRunner:
         q: queue.Queue[Tick] = queue.Queue()
         feed.start(q.put)
         log.info("Paper trading started; stops at %s (Ctrl+C to stop earlier)", stop_at)
-        self.ended_early = False
+        self.ended_early = self.stopped_by_user = False
         down_since = datetime.now()
         last_tick = datetime.now()
         try:
@@ -433,6 +448,7 @@ class LiveRunner:
                     break
         except KeyboardInterrupt:
             log.warning("Stopped by user")
+            self.stopped_by_user = True
         finally:
             feed.stop()
         return self.finish()

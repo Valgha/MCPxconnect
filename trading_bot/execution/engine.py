@@ -135,6 +135,12 @@ class TradingEngine:
             self._day_trades = 0
             self._day_points = 0.0
 
+    def restore_day(self, ts: datetime, trades: list[tuple[float, int]]) -> None:
+        """After a restart: today's earlier (net P&L, quantity) trades count towards the strategy's own limits."""
+        self._roll_day(ts)
+        self._day_trades += len(trades)
+        self._day_points += sum(net / max(1, qty) for net, qty in trades)
+
     def _current_index(self) -> int:
         """Candle index 'now': inside on_bar it is that candle; between candles (ticks) the next one."""
         return self._bar_index if self._in_bar else self._bar_index + 1

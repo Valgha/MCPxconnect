@@ -9,6 +9,7 @@
 # events:
 #   - {date: 2026-12-05, kind: rbi_policy, title: "RBI MPC policy decision"}
 #   - {date: 2027-01-12, kind: results, symbol: TCS, title: "TCS Q3 results"}
-#   - {date: 2026-12-25, kind: holiday, title: "Christmas - market closed"}
+#   - {date: 2027-01-26, kind: holiday, title: "Republic Day - market closed"}
 
-events: []
+events:
+  - {date: 2026-12-25, kind: holiday, title: "Christmas - NSE and BSE closed"}

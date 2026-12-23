@@ -16,6 +16,7 @@ _REGISTRY: dict[str, type[Strategy]] = {
 # this registry, so importing it eagerly would be circular.
 _LAZY: dict[str, tuple[str, str]] = {
     "scalp_candidate": ("trading_bot.strategies.scalp_candidate", "ScalpCandidate"),
+    "learning_day": ("trading_bot.strategies.learning_day", "LearningDay"),
 }
 
 

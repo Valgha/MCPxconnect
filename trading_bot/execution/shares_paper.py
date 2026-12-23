@@ -121,11 +121,12 @@ def fill(p: Portfolio, targets: list[str], bars: dict[str, pd.DataFrame], day: p
             trade(k, qty, Side.BUY)
 
 
-def month_is_over(sessions: pd.DatetimeIndex, today: date, holidays: set[date]) -> pd.Timestamp | None:
+def month_is_over(sessions: pd.DatetimeIndex, holidays: set[date]) -> pd.Timestamp | None:
     """Last session of the latest finished month, or None. A month is finished once no weekday that is not
-    a known holiday is left in it, or as soon as a later month has a session."""
+    a known holiday follows its last session, or as soon as a later month has a session. Today's date is
+    not used: during the last day, or if its prices are late, the month would look finished too early."""
     last = sessions[-1]
-    d = max(last.date(), today) + timedelta(days=1)
+    d = last.date() + timedelta(days=1)
     while d.weekday() >= 5 or d in holidays:
         d += timedelta(days=1)
     if (d.year, d.month) != (last.year, last.month):
@@ -191,7 +192,7 @@ class SharesPaper:
         for book in self.books.values():
             self._mark_days(book, bars, live, sessions)
         self.save()                                                  # fills are kept even if the next step fails
-        end = month_is_over(sessions, now.date(), self.holidays)
+        end = month_is_over(sessions, self.holidays)
         if force_signal:
             end = last
         due = end is not None and self.meta["pending"] is None and (

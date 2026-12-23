@@ -195,6 +195,13 @@ class SqliteJournal:
         )
         self.conn.commit()
 
+    def trades_today(self, label: str, strategy: str, now: datetime) -> list[tuple[float, int]]:
+        """(net P&L, quantity) of today's paper trades in earlier sessions of this strategy under `label`."""
+        return self.conn.execute(
+            "SELECT t.net_pnl, t.quantity FROM trades t JOIN runs r ON r.run_id = t.run_id WHERE r.mode = 'paper'"
+            " AND r.label = ? AND r.strategy = ? AND r.run_id <> ? AND substr(t.entry_time, 1, 10) = ? ORDER BY t.id",
+            (label, strategy, self.run_id, now.date().isoformat())).fetchall()
+
     def close(self) -> None:
         self.conn.commit()
         if self._owns_conn:

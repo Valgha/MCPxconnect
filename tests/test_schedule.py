@@ -1,6 +1,10 @@
-from datetime import datetime, time, timedelta
+import sys
+from datetime import date, datetime, time, timedelta
 
-from trading_bot.execution.schedule import next_session, run_days
+import pytest
+
+from trading_bot.config import ROOT
+from trading_bot.execution.schedule import MarketClosed, keep_awake, load_holidays, next_session, run_days
 
 START, END = time(9, 10), time(15, 20)
 
@@ -71,3 +75,32 @@ def test_run_days_gives_up_after_max_restarts():
 
     run_days(session, 1, START, END, clock=clock, sleep=clock.sleep, retry_delay=10, max_restarts=3)
     assert len(calls) == 4
+
+
+def test_known_holidays_are_skipped():
+    thu_eve = datetime(2026, 12, 24, 16, 0)
+    assert next_session(thu_eve, START, END, {date(2026, 12, 25)})[0] == datetime(2026, 12, 28, 9, 10)
+    assert date(2026, 12, 25) in load_holidays(ROOT / "config" / "events.yaml")
+
+
+def test_an_unlisted_holiday_is_noticed_and_not_counted():
+    clock, starts, reports = FakeClock(datetime(2026, 12, 25, 9, 10)), [], []
+
+    def session(end):
+        starts.append(clock.now)
+        if clock.now.date() == date(2026, 12, 25):
+            clock.now += timedelta(minutes=12)
+            raise MarketClosed("No trading today")
+        clock.now = end
+
+    assert run_days(session, 1, START, END, clock=clock, sleep=clock.sleep, after_day=lambda e: reports.append(e.date())) == 1
+    assert starts == [datetime(2026, 12, 25, 9, 10), datetime(2026, 12, 28, 9, 10)] and reports == [date(2026, 12, 28)]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_keep_awake_is_held_then_released():
+    import ctypes
+    state = ctypes.windll.kernel32.SetThreadExecutionState          # returns the previous state
+    with keep_awake() as held:
+        assert held and state(0x80000001) & 0x1
+    assert not state(0x80000000) & 0x1

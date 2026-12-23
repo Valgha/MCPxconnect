@@ -1,0 +1,22 @@
+# Paper experiment: does a futures model that learns after every session do better than one that relearns
+# once a year? NOT a proven strategy: in the 2023-2026 backtest its versions ranged from break-even to a loss
+# of about Rs 1,100 per lot per trade after costs (scripts/ml_research/). Paper only.
+
+defaults:
+  capital: 100000
+  params: {lots: 1, stop_pct: 1.0}
+  risk:
+    max_daily_loss: 25000
+    max_trades_per_day: 10
+    max_open_positions: 2
+
+strategies:
+  - id: futures_learn_daily
+    strategy: learning_day
+    params: {mode: daily}
+    note: Relearns after every session.
+
+  - id: futures_learn_yearly
+    strategy: learning_day
+    params: {mode: yearly}
+    note: Learns only from previous calendar years; the yardstick for whether daily learning helps.
