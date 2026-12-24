@@ -6,7 +6,8 @@ Data lives outside the repo (default `~/mcpx-data`) and must never be committed.
    `git clone --depth 1 https://github.com/marketcalls/india-index-pit-universe index-members` in that folder.
 2. `build_panel.py`, `check_panel.py`, `build_features.py` (each takes the data folder as its argument).
 3. Research: `simple_rules.py`, `learning_model.py`, `stress.py`, `final_checks.py`, `no_delivery.py`,
-   `delivery_seeds.py`. `replay_paper.py` runs the paper engine over past months and compares it with the backtest.
+   `delivery_seeds.py`, `start_months.py` (every starting month, held 1 to 3 years),
+   `crash_protection.py` (cash below the 200-day average, or two portfolios mixed: no version passed). `replay_paper.py` runs the paper engine over past months and compares it with the backtest.
 
 ## Paper trading
 
