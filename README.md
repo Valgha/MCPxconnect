@@ -95,9 +95,14 @@ python -m trading_bot forward-report                                        # sc
 python -m trading_bot replay --strategy-set --speed 120                     # demo without credentials
 ```
 
-* `config/forward_test.yaml` lists the strategies that held up in the scalping lab. Each one paper-trades
+* `config/forward_test.yaml` (retired 24 Dec 2026: every strategy in it loses after costs) lists the scalping lab's
+  candidates. Each one paper-trades
   independently (own candle size, capital, risk limits, journal run). `scalp_candidate` runs the lab's own
   signal code, and tests check that it reproduces the lab's trades exactly.
+* **Start by itself on Windows**: `powershell -ExecutionPolicy Bypass -File scripts\windows\register_tasks.ps1`
+  registers two paper-only tasks: the futures learning model (09:00, checked every 5 minutes and started again if
+  it died) and the evening share run (18:00). They wake the PC if it is plugged in and wake timers are allowed.
+  Output: `logs/task_*.log`. `-Remove` deletes them.
 * **Cost gate**: a trade should aim for at least 3× its round-trip cost (charges + slippage). In paper
   (`gate_mode: shadow`) every signal is still traded and tagged `gate:pass` / `gate:fail`, so the scorecard
   shows whether the gate helps. Live, set `gate_mode: enforce`.

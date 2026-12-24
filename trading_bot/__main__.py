@@ -190,6 +190,7 @@ def _run_forward(settings, args, mode: str, instruments, live_status: bool, driv
     symbols = [i.symbol for i in instruments]
     journals: dict[str, SqliteJournal] = {}
     earlier: dict[str, list[tuple[float, int]]] = {}
+    left_open: dict[str, list] = {}                     # trades a crashed session never closed
 
     def journal_factory(spec):
         if getattr(args, "no_db", False):
@@ -200,6 +201,7 @@ def _run_forward(settings, args, mode: str, instruments, live_status: bool, driv
                           autocommit_every=1 if live_status else 500, share_with=first)
         if mode == "paper":
             earlier[spec.id] = j.trades_today(group, spec.id, datetime.now())
+            left_open[spec.id] = j.open_trades(group, spec.id)
         j.start_run(mode, spec.id, {"strategy": spec.name, **spec.params}, symbols, label=group)
         journals[spec.id] = j
         return j, j.run_id
@@ -209,13 +211,19 @@ def _run_forward(settings, args, mode: str, instruments, live_status: bool, driv
                         status_writer=StatusWriter(settings.status_file) if live_status else None,
                         mode=mode, strategies=specs, journal_factory=journal_factory,
                         **(runner_kwargs or {}))
-    for sid, trades in earlier.items():
-        runner.restore_day(sid, trades, datetime.now())
+    runner.resume_open = bool(left_open)
+
+    def restore_limits():
+        for sid, trades in earlier.items():
+            runner.restore_day(sid, trades, datetime.now())
+
     print(f"Forward test '{group}': {len(specs)} strategies on {', '.join(symbols)}")
     for s in specs:
         print(f"  - {s.id}: {runner.books[s.id].label}")
     if prepare is not None:
-        prepare(runner)
+        prepare(runner, left_open, restore_limits)
+    else:
+        restore_limits()
     metrics = drive(runner)
     for sid, j in reversed(list(journals.items())):     # connection owner (first) closes last
         j.end_run(runner.strategy_metrics.get(sid))
@@ -295,15 +303,22 @@ def _cmd_paper(args: argparse.Namespace) -> int:
     if args.strategy_set:
         _prepare_learning(angel, settings, args.strategy_set)
 
-        def preload(runner):
+        def preload(runner, left_open, restore_limits):
+            from .execution.recovery import resume_today, settle_earlier_days
+
             now = datetime.now()
             # enough calendar days for the longest indicator window, with room for a holiday week
             bars = max(math.ceil(s.window * s.builder.seconds / 22500) for s in runner.slots.values())
             days = max(settings.feed.warmup_days + 4, math.ceil(bars * 7 / 5) + 4)
+            settle_earlier_days(runner, left_open, lambda inst, end: angel.get_candles(
+                inst, "ONE_MINUTE", end - timedelta(days=days), end), now)
+            restore_limits()               # after the old trades, which count towards their own day
             for inst in instruments:       # 1-minute history; each strategy resamples it
                 hist = angel.get_candles(inst, "ONE_MINUTE", now - timedelta(days=days), now)
                 if not hist.empty:
-                    runner.preload_history(inst.symbol, hist, now=now)
+                    resumed = resume_today(runner, left_open, inst.symbol, hist, now)
+                    runner.preload_history(inst.symbol, hist, now=now, slots=[
+                        s for s in runner.slots_by_symbol[inst.symbol] if not any(s is r for r in resumed)])
 
         closed = stopped = False
 
@@ -385,7 +400,7 @@ def _cmd_forward_run(args: argparse.Namespace) -> int:
     try:
         with keep_awake():
             days = run_days(session, args.days, start, end, after_day=after_day,
-                            holidays=load_holidays(ROOT / "config" / "events.yaml"))
+                            holidays=load_holidays(ROOT / "config" / "events.yaml"), today_only=args.today)
     except KeyboardInterrupt:
         print("\nForward test stopped by user.")
         return 0
@@ -683,6 +698,8 @@ def build_parser() -> argparse.ArgumentParser:
     fw.add_argument("--report-dir", default=reports_dir, help="where the daily Markdown reports go")
     fw.add_argument("--no-git", action="store_true",
                     help="write the daily report but don't commit and push it")
+    fw.add_argument("--today", action="store_true",
+                    help="stop after today's session instead of waiting for later days (used by Windows Task Scheduler)")
     fw.set_defaults(func=_cmd_forward_run)
 
     dr = sub.add_parser("daily-report", help="write one day's forward-test report (Markdown)")

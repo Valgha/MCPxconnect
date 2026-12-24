@@ -10,7 +10,7 @@ from trading_bot import __main__ as cli
 from trading_bot.config import RiskConfig, load_settings
 from trading_bot.execution import live_runner as LR
 from trading_bot.execution.schedule import MarketClosed
-from trading_bot.models import Instrument, Tick, Trade
+from trading_bot.models import Instrument, Position, Tick, Trade
 from trading_bot.risk.kill_switch import KillSwitch
 from trading_bot.storage import SqliteJournal
 
@@ -123,3 +123,36 @@ def test_prices_from_before_the_open_or_another_day_are_ignored():
     for ts in (today.replace(hour=15, minute=30) - timedelta(days=1), today.replace(hour=9, minute=10), today.replace(hour=9, minute=15)):
         r.on_feed_tick(Tick(ts, "1", 100.0))
     assert got == [today.replace(hour=9, minute=15)]
+
+
+def test_the_paper_command_picks_up_an_open_trade(paper, monkeypatch):
+    s, args = paper
+    now = datetime.now()
+    if now.time() < time(0, 10) or now.time() > time(23, 50):
+        pytest.skip("the trade would fall on another day")
+    s = LR.replace(s, session=LR.replace(s.session, square_off_at=time(23, 58)))
+    monkeypatch.setattr(cli, "load_settings", lambda *_: s)
+    monkeypatch.setattr(Broker, "get_candles", lambda self, inst, interval, start, end: pd.DataFrame(
+        {c: 100.0 for c in ("open", "high", "low", "close", "volume")},
+        pd.date_range(end=pd.Timestamp(end).floor("min"), periods=30, freq="min")))
+    j = SqliteJournal(s.db_path, "crashed")
+    j.start_run("paper", "a", {}, ["NIFTYTEST"], label="t")
+    j.save_open(Position(INST, 1, 65, 100.0, now - timedelta(minutes=6), stop_loss=95.0), now - timedelta(minutes=5))
+    j.close()
+
+    def left():
+        j = SqliteJournal(s.db_path, "look")
+        rows = j.open_trades("t", "a")
+        j.close()
+        return rows
+
+    end_with(monkeypatch, ended_early=True)         # the feed dies again: still not lost
+    cli._cmd_paper(args)
+    (run_id, pos, seen_at), = left()
+    assert run_id != "crashed" and pos.tags == "recovered" and seen_at > now - timedelta(minutes=2)
+    end_with(monkeypatch)                           # a normal end of session closes it
+    cli._cmd_paper(args)
+    assert left() == []
+    j = SqliteJournal(s.db_path, "look2")
+    assert j.conn.execute("SELECT COUNT(*), MIN(tags) FROM trades").fetchone() == (1, "recovered")
+    j.close()

@@ -40,6 +40,8 @@ from .engine import TradingEngine
 
 log = logging.getLogger(__name__)
 
+SAVE_EVERY = 10.0        # seconds between saves of an open trade that hasn't changed
+
 SECONDS_TO_INTERVAL = {60: "ONE_MINUTE", 180: "THREE_MINUTE", 300: "FIVE_MINUTE",
                        600: "TEN_MINUTE", 900: "FIFTEEN_MINUTE", 1800: "THIRTY_MINUTE",
                        3600: "ONE_HOUR"}
@@ -79,6 +81,16 @@ class _Slot:
     index: list[datetime] = field(default_factory=list)
     last_price: float | None = None
     last_ts: datetime | None = None
+    saved: tuple | None = None                    # what save_open last wrote
+    saved_at: datetime | None = None
+
+    def reset(self) -> None:
+        """Forget all prices (after settling a trade from an earlier day)."""
+        self.candles.clear()
+        self.index.clear()
+        self.builder = CandleBuilder(self.builder.seconds, self.builder.anchor)
+        self.last_price = self.last_ts = None
+        self.engine.clear_cooldown()
 
 
 def _anchor(settings: Settings) -> int:
@@ -138,6 +150,8 @@ class LiveRunner:
             self.books[spec.id] = _Book(spec, s, RiskManager(s.risk, s.capital, kill_switch), bk, jr, rid,
                                         getattr(probe, "label", spec.name))
         self.run_id = run_id if not self.multi else None
+        self.resume_open = False        # True: save open trades; after a dead feed leave them for the next session
+        self.ended_early = False
 
         self.slots: dict[str, _Slot] = {}
         self.slots_by_symbol: dict[str, list[_Slot]] = {}
@@ -148,6 +162,7 @@ class LiveRunner:
                 strategy = create_strategy(book.spec.name, book.spec.params)
                 engine = TradingEngine(book.broker, strategy, book.risk, book.settings, inst,
                                        journal=book.journal, overrides=overrides)
+                engine.tick_driven = True
                 seconds = strategy.candle_seconds or settings.feed.candle_seconds
                 slot = _Slot(inst, strategy, engine, CandleBuilder(seconds, anchor), book,
                              window=strategy.history_bars)
@@ -157,9 +172,11 @@ class LiveRunner:
                 self.token_map[inst.token] = inst.symbol
 
     # ---- warm-up -------------------------------------------------------
-    def preload_history(self, symbol: str, candles: pd.DataFrame, now: datetime | None = None) -> None:
+    def preload_history(self, symbol: str, candles: pd.DataFrame, now: datetime | None = None,
+                        slots: list[_Slot] | None = None) -> None:
         """Seed indicators from history (any candle size that divides each strategy's size).
-        Candles at/after the current (unfinished) bucket are dropped."""
+        The current (unfinished) candle is started from its minutes so far, so that a session starting
+        in the middle of a candle still gets that candle's true open, high and low."""
         from ..scalp.data import resample
 
         base = candles.sort_index()
@@ -167,7 +184,7 @@ class LiveRunner:
             base_sec = int(pd.Series(base.index).diff().dropna().dt.total_seconds().mode().iloc[0])
         else:
             base_sec = 60
-        for slot in self.slots_by_symbol.get(symbol, []):
+        for slot in self.slots_by_symbol.get(symbol, []) if slots is None else slots:
             sec = slot.builder.seconds
             if sec % 60 or sec % base_sec:
                 log.info("%s %s: can't build %ss candles from %ss history; warming up live",
@@ -175,7 +192,13 @@ class LiveRunner:
                 continue
             df = base if sec == base_sec else resample(base, sec // 60)
             if now is not None:
-                df = df[df.index < slot.builder.bucket_start(now)]
+                start = slot.builder.bucket_start(now)
+                df = df[df.index < start]
+                part = base[(base.index >= start) & (base.index <= now)]
+                if sec > base_sec and len(part):
+                    slot.builder.current = Candle(
+                        start, float(part["open"].iloc[0]), float(part["high"].max()), float(part["low"].min()),
+                        float(part["close"].iloc[-1]), int(part["volume"].sum()), len(part))
             tail = df.tail(slot.window)
             for ts, row in tail.iterrows():
                 slot.candles.append({k: float(row[k]) for k in ("open", "high", "low", "close", "volume")})
@@ -214,6 +237,7 @@ class LiveRunner:
             if slot.engine.has_pending:
                 slot.engine.execute_pending(tick.ts, tick.ltp)
             slot.engine.on_tick(tick.ts, tick.ltp)
+            self.save_open(slot, tick.ts)
         self.publish_status()
 
     def flush_idle(self, now: datetime) -> None:
@@ -224,6 +248,17 @@ class LiveRunner:
                 self._on_candle(slot, candle)
                 if slot.engine.has_pending and slot.last_price is not None:
                     slot.engine.execute_pending(now, slot.last_price)
+                self.save_open(slot, now)
+
+    def save_open(self, slot: _Slot, seen_at: datetime, force: bool = False) -> None:
+        """Keep the open trade on disk, so that a crash can't lose it. Closing it removes it (Journal.on_trade)."""
+        pos = slot.engine.position
+        if not self.resume_open or pos is None:
+            return
+        state = (pos.entry_time, pos.stop_loss, pos.bars_held)
+        if force or state != slot.saved or (seen_at - slot.saved_at).total_seconds() >= SAVE_EVERY:
+            slot.book.journal.save_open(pos, seen_at)
+            slot.saved, slot.saved_at = state, seen_at
 
     def _on_candle(self, slot: _Slot, candle: Candle) -> None:
         slot.candles.append(candle.as_dict())
@@ -239,6 +274,10 @@ class LiveRunner:
     # ---- live status ---------------------------------------------------
     def _book_slots(self, book: _Book) -> list[_Slot]:
         return [s for s in self.slots.values() if s.book is book]
+
+    def book_slot(self, strategy_id: str, symbol: str | None = None) -> _Slot:
+        slots = self._book_slots(self.books[strategy_id])
+        return next(s for s in slots if symbol is None or s.instrument.symbol == symbol)
 
     def book_equity(self, book: _Book) -> float:
         total = book.settings.capital
@@ -365,6 +404,10 @@ class LiveRunner:
 
     def finish(self) -> dict:
         for slot in self.slots.values():
+            if self.resume_open and self.ended_early:
+                if slot.engine.position is not None:
+                    log.warning("%s: leaving the open trade for the next session to pick up", slot.book.spec.id)
+                continue                # the last price seen may be hours old: don't close on it
             candle = slot.builder.flush(None)
             if candle is not None:
                 self._on_candle(slot, candle)

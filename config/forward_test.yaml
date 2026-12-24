@@ -1,3 +1,6 @@
+# RETIRED on 24 Dec 2026: all seven strategies lose money after costs on six years of prices.
+# Kept for reference and tests; nothing starts this set automatically any more.
+#
 # Forward-test set: the strategies that held up in the scalping lab
 # (data/research/scalp_20261201_011906/report.md). None passed the overfitting test
 # (deflated Sharpe 0.00), so live paper trading is how we find out which, if any, are real.

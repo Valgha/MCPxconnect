@@ -10,6 +10,7 @@ as a trading day.
 from __future__ import annotations
 
 import logging
+import threading
 import time as _time
 from collections.abc import Callable, Collection
 from contextlib import contextmanager
@@ -32,21 +33,42 @@ def load_holidays(path: Path) -> set[date]:
 
 
 @contextmanager
-def keep_awake():
+def keep_awake(renew_seconds: float = 30.0):
     """Stop Windows going to sleep from inactivity while this runs. It is released on exit and changes no
-    settings. Closing the lid or choosing Sleep still puts the computer to sleep."""
+    settings. Closing the lid or choosing Sleep still puts the computer to sleep.
+
+    The request is renewed all the time: on 2026-12-23 one made only once was gone after a short sleep, and
+    the computer then slept through 98 minutes of trading."""
     import ctypes
 
     continuous, system_required = 0x80000000, 0x00000001
     kernel = getattr(getattr(ctypes, "windll", None), "kernel32", None)
-    held = bool(kernel and kernel.SetThreadExecutionState(continuous | system_required))
+    if kernel is None:
+        log.warning("Can't keep this computer awake; if it sleeps, sessions will be missed")
+        yield False
+        return
+    ready, stop, held = threading.Event(), threading.Event(), False
+
+    def hold() -> None:                     # Windows ties the request to the thread that makes it
+        nonlocal held
+        held = bool(kernel.SetThreadExecutionState(continuous | system_required))
+        ready.set()
+        while not stop.wait(renew_seconds):
+            before = kernel.SetThreadExecutionState(continuous | system_required)
+            if not before & system_required:
+                log.warning("The keep-awake request had been dropped (did the computer sleep?); renewed")
+        kernel.SetThreadExecutionState(continuous)
+
+    thread = threading.Thread(target=hold, name="keep-awake", daemon=True)
+    thread.start()
+    ready.wait(5)
     if not held:
         log.warning("Can't keep this computer awake; if it sleeps, sessions will be missed")
     try:
         yield held
     finally:
-        if held:
-            kernel.SetThreadExecutionState(continuous)
+        stop.set()
+        thread.join(5)
 
 
 def next_session(now: datetime, start: time, end: time,
@@ -65,11 +87,15 @@ def run_days(session: Callable[[datetime], None], days: int, start: time, end: t
              sleep: Callable[[float], None] = _time.sleep,
              retry_delay: float = 60.0, max_restarts: int = 20,
              after_day: Callable[[datetime], None] | None = None,
-             holidays: Collection[date] = ()) -> int:
-    """Run `session(session_end)` on `days` trading days. Returns the number of days run."""
-    done = 0
+             holidays: Collection[date] = (), today_only: bool = False) -> int:
+    """Run `session(session_end)` on `days` trading days. Returns the number of days run.
+    With `today_only` it returns instead of waiting for a later day (Windows starts it again then)."""
+    done, first_day = 0, clock().date()
     while done < days:
         s, e = next_session(clock(), start, end, holidays)
+        if today_only and s.date() != first_day:
+            log.info("No session left today (%s)", first_day)
+            break
         wait = (s - clock()).total_seconds()
         if wait > 0:
             log.info("Next session %s - %s (waiting %.0f min)", s, e.time(), wait / 60)

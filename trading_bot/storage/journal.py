@@ -12,11 +12,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
-from ..models import OrderRequest, OrderResult, Signal, Trade
+from ..models import Instrument, OrderRequest, OrderResult, Position, Signal, Trade
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -53,6 +54,12 @@ CREATE TABLE IF NOT EXISTS trades (
 );
 CREATE TABLE IF NOT EXISTS equity (
     run_id TEXT NOT NULL, ts TEXT NOT NULL, equity REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS open_trades (          -- trades open right now, for recovery after a crash
+    run_id TEXT NOT NULL, symbol TEXT NOT NULL,
+    seen_at TEXT NOT NULL,               -- prices up to here were handled
+    position TEXT NOT NULL,              -- JSON
+    PRIMARY KEY (run_id, symbol)
 );
 CREATE INDEX IF NOT EXISTS ix_trades_run ON trades(run_id, exit_time);
 CREATE INDEX IF NOT EXISTS ix_orders_run ON orders(run_id, ts);
@@ -202,6 +209,32 @@ class SqliteJournal:
             " AND r.label = ? AND r.strategy = ? AND r.run_id <> ? AND substr(t.entry_time, 1, 10) = ? ORDER BY t.id",
             (label, strategy, self.run_id, now.date().isoformat())).fetchall()
 
+    # ---- open trades (crash recovery) ----------------------------------
+    def save_open(self, pos: Position, seen_at: datetime) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO open_trades (run_id, symbol, seen_at, position) VALUES (?,?,?,?)",
+                          (self.run_id, pos.instrument.symbol, seen_at.isoformat(),
+                           json.dumps(asdict(pos), default=str)))
+        self.conn.commit()
+
+    def adopt_open(self, run_id: str, pos: Position, seen_at: datetime) -> None:
+        """This run takes over a trade that run `run_id` left open."""
+        self.conn.execute("DELETE FROM open_trades WHERE run_id = ? AND symbol = ?", (run_id, pos.instrument.symbol))
+        self.save_open(pos, seen_at)
+
+    def open_trades(self, label: str, strategy: str) -> list[tuple[str, Position, datetime]]:
+        """(run_id, trade, last seen) that earlier paper sessions of this strategy left open, oldest first."""
+        rows = self.conn.execute(
+            "SELECT o.run_id, o.position, o.seen_at FROM open_trades o JOIN runs r ON r.run_id = o.run_id"
+            " WHERE r.mode = 'paper' AND r.label = ? AND r.strategy = ? AND o.run_id <> ? ORDER BY o.seen_at",
+            (label, strategy, self.run_id)).fetchall()
+        out = []
+        for run_id, text, seen_at in rows:
+            d = json.loads(text)
+            d["instrument"] = Instrument(**d["instrument"])
+            d["entry_time"] = datetime.fromisoformat(d["entry_time"])
+            out.append((run_id, Position(**d), datetime.fromisoformat(seen_at)))
+        return out
+
     def close(self) -> None:
         self.conn.commit()
         if self._owns_conn:
@@ -249,6 +282,8 @@ class SqliteJournal:
              round(trade.net_pnl, 4), (trade.exit_time - trade.entry_time).total_seconds(),
              getattr(trade, "tags", "") or None),
         )
+        # same transaction: a crash can't leave the trade both open and closed
+        self.conn.execute("DELETE FROM open_trades WHERE run_id = ? AND symbol = ?", (self.run_id, trade.symbol))
         self._wrote()
 
     def on_equity(self, ts: datetime, equity: float) -> None:

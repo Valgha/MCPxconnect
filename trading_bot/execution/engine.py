@@ -79,6 +79,8 @@ class TradingEngine:
         self._day = None
         self._day_trades = 0
         self._day_points = 0.0          # net points per unit today (for daily_loss_limit_pct)
+        self.tick_driven = False        # True: every price goes through on_tick, so on_bar needn't check stops
+        self.entries_allowed = True     # False while missed prices are replayed (execution/recovery.py)
 
     # ---- main loop -----------------------------------------------------
     def on_bar(self, ts: datetime, bar: pd.Series, signals_enabled: bool = True) -> None:
@@ -96,7 +98,8 @@ class TradingEngine:
         if self.position is not None and past_square_off:
             self._exit(ts, o, "square_off")
 
-        if self.position is not None:
+        # A finished live candle can hold prices from before the trade; its ticks were checked one by one.
+        if self.position is not None and not self.tick_driven:
             self._check_exit_levels(ts, o, h, l)
 
         if self.position is not None and self.risk.daily_loss_reached(self.position.unrealized_pnl(c)):
@@ -140,6 +143,24 @@ class TradingEngine:
         self._roll_day(ts)
         self._day_trades += len(trades)
         self._day_points += sum(net / max(1, qty) for net, qty in trades)
+
+    def restore_position(self, pos: Position) -> None:
+        """Carry on with a trade opened by an earlier session (execution/recovery.py)."""
+        self._roll_day(pos.entry_time)
+        self._day_trades += 1
+        self.risk.record_entry(pos.entry_time)
+        self.position = pos
+
+    def clear_cooldown(self) -> None:
+        self._cooldown_until = -1
+
+    def drop_pending(self) -> None:
+        self._pending = self._pending_bar = self._pending_index = self._pending_ts = None
+
+    def check_range(self, ts: datetime, o: float, h: float, l: float) -> None:
+        """Stop-loss / target against the range of a (1-minute) candle."""
+        if self.position is not None:
+            self._check_exit_levels(ts, o, h, l)
 
     def _current_index(self) -> int:
         """Candle index 'now': inside on_bar it is that candle; between candles (ticks) the next one."""
@@ -230,6 +251,8 @@ class TradingEngine:
 
     def _enter(self, ts: datetime, side: int, price: float, reason: str,
                signal_index: int | None = None, signal_bar: pd.Series | None = None) -> None:
+        if not self.entries_allowed:
+            return
         if self._intraday and ts.time() >= self.settings.session.no_new_entries_after:
             log.debug("%s: skip entry after cutoff", ts)
             return

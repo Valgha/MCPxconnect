@@ -121,6 +121,24 @@ def test_preload_resamples_and_skips_current_bucket(settings):
     assert s1.index[-1] == datetime(2026, 1, 6, 10, 1)
 
 
+def test_starting_mid_candle_keeps_its_true_range(settings):
+    """2026-12-23: a session started at 11:36 built the 11:15 candle from its last 9 minutes only."""
+    minutes = pd.date_range("2026-12-01 09:15", periods=20, freq="min")
+    hist = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 10}, index=minutes)
+    hist.loc[minutes[16], ["high", "low"]] = [110.0, 90.0]          # 09:31, before the bot started
+    inst = Instrument("AAA-EQ", "1", "NSE")
+    runner = LiveRunner(settings, "ema_crossover", None, [inst], None, KillSwitch(settings.kill_switch_file),
+                        strategies=[StrategySpec("a", "scalp_candidate", {"minutes": 15})])
+    now = datetime(2026, 12, 1, 9, 35)
+    runner.preload_history("AAA-EQ", hist, now=now)
+    slot = runner.slots["a|AAA-EQ"]
+    assert slot.index == [datetime(2026, 12, 1, 9, 15)]             # only the finished candle
+    slot.builder.on_tick(Tick(now, "1", 104.0))
+    done, = slot.builder.on_tick(Tick(datetime(2026, 12, 1, 9, 45), "1", 105.0))
+    assert (done.start, done.open, done.high, done.low, done.close) == (
+        datetime(2026, 12, 1, 9, 30), 100.0, 110.0, 90.0, 104.0)
+
+
 def test_candle_builder_anchor():
     b = CandleBuilder(1500, anchor_seconds=9 * 3600 + 15 * 60)       # 25-minute candles from 09:15
     assert b.bucket_start(datetime(2026, 1, 5, 9, 39)) == datetime(2026, 1, 5, 9, 15)
